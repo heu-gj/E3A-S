@@ -1,0 +1,37 @@
+backbone_checkpoint: ${oc.env:VGGT_OMEGA_CHECKPOINT,null}
+backbone_autocast: false
+num_entity_queries: 16
+entity_dim: 256
+entity_attention_heads: 8
+write_scene_registers: true
+predict_contact: false
+action_labels: []
+anticipation_horizon_sec: 2.0
+memory:
+  enabled: false
+  birth_threshold: 0.35
+  observation_threshold: 0.25
+  identity_write_rate: 0.2
+  lost_after_sec: 2.0
+  retire_after_sec: null
+  reid_similarity: 0.7
+  identity_weight: 1.0
+  assignment_weight: 1.0
+geometry:
+  enabled: false
+  use_hints: true
+  align_windows: false
+  min_patch_confidence: 0.4
+  mask_threshold: 0.5
+  visibility_threshold: 0.5
+  foreground_threshold: 0.55
+  attention_strength: 2.0
+  anchor_frames: 4
+  anchor_points_per_frame: 128
+  min_inliers: 8
+  min_inlier_ratio: 0.6
+  min_static_coverage: 0.2
+  alignment_tolerance: 0.08
+  coarse_weight: 1.0
+  use_registered_depth: false
+  entity_center_weight: 1.0

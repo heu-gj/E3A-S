@@ -1,0 +1,7 @@
+source: visor
+root: ${oc.env:VISOR_ROOT,/shares2/gaojia/code/E3A/E3A-S/data/VISOR}
+epic_annotations: ${oc.env:EPIC_ANNOTATIONS,/shares2/gaojia/datasets/LLM/epic/epic-kitchens-100-annotations}
+frames_per_window: 2
+frame_stride: 1
+window_stride: 2
+image_size: [288, 512]

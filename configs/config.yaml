@@ -1,0 +1,42 @@
+defaults:
+  - e3a_schema
+  - data: hoi4d
+  - model: e3a
+  - _self_
+  - experiment: null
+
+loader:
+  batch_size: 1
+  num_workers: 0
+  pin_memory: false
+
+device: auto
+output_dir: outputs/e3a
+
+anticipation:
+  enabled: false
+  excluded_actions: [rest, stop]
+  event_weight: 1.0
+  verb_weight: 1.0
+  target_weight: 1.0
+  onset_weight: 1.0
+
+training:
+  epochs: 1
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  freeze_backbone: true
+  seed: 42
+  max_batches_per_epoch: null
+  loss:
+    mask_bce: 1.0
+    mask_dice: 1.0
+    box_l1: 5.0
+    box_giou: 2.0
+    visibility: 1.0
+
+evaluation:
+  visibility_threshold: 0.5
+  mask_threshold: 0.5
+  iou_threshold: 0.5
+  max_batches: null

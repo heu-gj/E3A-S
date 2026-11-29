@@ -1,0 +1,37 @@
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import torch
+
+from .config import GeometryConfig, MemoryConfig, ModelConfig
+
+
+def load_checkpoint(path: str | Path) -> dict:
+    return torch.load(Path(path).expanduser(), map_location="cpu", weights_only=True, mmap=True)
+
+
+def model_metadata(config: ModelConfig) -> dict:
+    metadata = asdict(config)
+    metadata.pop("backbone_checkpoint")
+    return metadata
+
+
+def checkpoint_model_config(config: ModelConfig, saved: dict) -> ModelConfig:
+    if "model_config" in saved:
+        values = dict(saved["model_config"])
+        values["memory"] = MemoryConfig(**values["memory"])
+        values["geometry"] = GeometryConfig(**values["geometry"])
+        return ModelConfig(**values)
+    architecture = replace(
+        config,
+        backbone_checkpoint=None,
+        memory=MemoryConfig(**saved.get("memory", {})),
+        geometry=GeometryConfig(**saved.get("geometry", {})),
+    )
+    if (action := saved.get("anticipation")) is not None:
+        architecture = replace(
+            architecture,
+            action_labels=action["labels"],
+            anticipation_horizon_sec=action["horizon_sec"],
+        )
+    return architecture

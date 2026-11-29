@@ -1,0 +1,7 @@
+defaults:
+  - egoexo_relations
+  - _self_
+
+source: egoexo_correspondence
+paired_windows: false
+frames_per_window: 1

@@ -1,0 +1,108 @@
+--- a/vggt_omega/models/heads/dense_head.py
++++ b/vggt_omega/models/heads/dense_head.py
+@@ -36,6 +36,7 @@
+             )
+ 
+         self.patch_size = patch_size
++        self.feature_dim = features
+         self.intermediate_layer_idx = intermediate_layer_idx
+         self.final_shuffle_factor = patch_size // 4
+         self.norm = nn.LayerNorm(dim_in, eps=1e-5)
+@@ -75,32 +76,35 @@
+         images: torch.Tensor,
+         patch_token_start: int,
+         frames_chunk_size: int | None = 8,
+-    ) -> tuple[torch.Tensor, torch.Tensor]:
++        *,
++        return_features: bool = False,
++    ) -> tuple[torch.Tensor, ...]:
+         if patch_token_start is None:
+             raise ValueError("patch_token_start is required for DenseHead")
+ 
+         _, num_frames, _, _, _ = images.shape
+ 
+         if frames_chunk_size is None or frames_chunk_size >= num_frames:
+-            return self._forward_impl(aggregated_tokens_list, images, patch_token_start)
++            return self._forward_impl(
++                aggregated_tokens_list, images, patch_token_start, return_features=return_features
++            )
+ 
+         assert frames_chunk_size > 0
+ 
+-        depth_chunks = []
+-        depth_conf_chunks = []
++        chunks = []
+         for frames_start_idx in range(0, num_frames, frames_chunk_size):
+             frames_end_idx = min(frames_start_idx + frames_chunk_size, num_frames)
+-            depth_chunk, depth_conf_chunk = self._forward_impl(
++            chunk = self._forward_impl(
+                 aggregated_tokens_list,
+                 images,
+                 patch_token_start,
+                 frames_start_idx,
+                 frames_end_idx,
++                return_features=return_features,
+             )
+-            depth_chunks.append(depth_chunk)
+-            depth_conf_chunks.append(depth_conf_chunk)
++            chunks.append(chunk)
+ 
+-        return torch.cat(depth_chunks, dim=1), torch.cat(depth_conf_chunks, dim=1)
++        return tuple(torch.cat(parts, dim=1) for parts in zip(*chunks, strict=True))
+ 
+     def _forward_impl(
+         self,
+@@ -109,7 +113,9 @@
+         patch_token_start: int,
+         frames_start_idx: int | None = None,
+         frames_end_idx: int | None = None,
+-    ) -> tuple[torch.Tensor, torch.Tensor]:
++        *,
++        return_features: bool = False,
++    ) -> tuple[torch.Tensor, ...]:
+         if frames_start_idx is not None and frames_end_idx is not None:
+             images = images[:, frames_start_idx:frames_end_idx].contiguous()
+ 
+@@ -155,6 +161,8 @@
+         if depth.dtype != torch.float32 or depth_conf.dtype != torch.float32:
+             raise TypeError(f"DenseHead outputs must be fp32, got depth={depth.dtype}, conf={depth_conf.dtype}")
+ 
++        if return_features:
++            return depth, depth_conf, fused.unflatten(0, (batch_size, num_frames))
+         return depth, depth_conf
+ 
+     def _apply_pos_embed(self, x: torch.Tensor, width: int, height: int, ratio: float = 0.1) -> torch.Tensor:
+--- a/vggt_omega/models/vggt_omega.py
++++ b/vggt_omega/models/vggt_omega.py
+@@ -37,7 +37,11 @@
+         self.text_alignment_head = TextAlignmentHead(dim_in=2 * embed_dim) if enable_alignment else None
+ 
+     def forward(
+-        self, images: torch.Tensor, *, token_interaction: TokenInteraction | None = None
++        self,
++        images: torch.Tensor,
++        *,
++        token_interaction: TokenInteraction | None = None,
++        return_dense_features: bool = False,
+     ) -> dict[str, torch.Tensor]:
+         if len(images.shape) == 4:
+             images = images.unsqueeze(0)
+@@ -67,13 +71,15 @@
+                 )
+ 
+             if self.dense_head is not None:
+-                depth, depth_conf = self.dense_head(
++                dense_outputs = self.dense_head(
+                     aggregated_tokens_list,
+                     images=images,
+                     patch_token_start=patch_token_start,
++                    return_features=return_dense_features,
+                 )
+-                predictions["depth"] = depth
+-                predictions["depth_conf"] = depth_conf
++                predictions["depth"], predictions["depth_conf"] = dense_outputs[:2]
++                if return_dense_features:
++                    predictions["dense_features"] = dense_outputs[2]
+ 
+             if self.text_alignment_head is not None:
+                 predictions.update(

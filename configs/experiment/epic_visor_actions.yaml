@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - epic_visor_verbs
+  - _self_
+
+anticipation:
+  predict_nouns: true
+output_dir: outputs/epic_visor_actions

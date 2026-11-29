@@ -1,0 +1,11 @@
+# @package _global_
+defaults:
+  - override /data: epic_visor
+
+anticipation:
+  enabled: true
+  event_weight: 0.0
+  target_weight: 0.0
+  onset_weight: 0.0
+
+output_dir: outputs/epic_visor_verbs

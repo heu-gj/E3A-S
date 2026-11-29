@@ -1,0 +1,266 @@
+from collections.abc import Sequence
+from dataclasses import dataclass, field, fields
+
+import torch
+from torch import Tensor
+from torch.nn import functional as F
+from torchvision.ops import box_convert, generalized_box_iou_loss
+
+from ..config import AnticipationConfig, EntityLossConfig
+from ..data.anticipation import FutureEvent
+from ..data.contact import contact_rows
+from ..data.entity_targets import build_entity_targets
+from ..models.heads.anticipation import future_log_joint
+from .identity import identity_consistency, identity_observations
+from .matching import match_entities
+
+
+@dataclass(frozen=True)
+class EntityLoss:
+    total: Tensor
+    components: dict[str, Tensor]
+    matched_observations: int
+    visibility_observations: int
+    future_counts: dict[str, int]
+    reservations: list[tuple[Tensor, Tensor]]
+    identity_views: list[tuple[Tensor, Tensor]]
+    reservation_ids: list[Tensor | None] = field(default_factory=list)
+    verified_tracks: list[bool] = field(default_factory=list)
+
+
+def _forecast_losses(
+    event: FutureEvent,
+    event_logit: Tensor,
+    joint: Tensor,
+    onset: Tensor,
+    matched_ids: Tensor,
+    slots: Tensor,
+) -> dict[str, Tensor]:
+    losses = {}
+    if event.event_valid:
+        losses["future_event"] = F.softplus(-event_logit if event.occurs else event_logit)
+    if not event.occurs:
+        return losses
+
+    if event.target_instance_id is not None:
+        matched_slots = slots[matched_ids == event.target_instance_id]
+        if matched_slots.numel():
+            joint = joint[matched_slots]
+            target_log_prob = joint.logsumexp(dim=1, keepdim=True)
+            losses["future_target"] = -target_log_prob.squeeze()
+            joint = joint - target_log_prob
+            onset = onset[matched_slots]
+
+    if event.verb_index is not None:
+        joint = joint[:, event.verb_index]
+        onset = onset[:, event.verb_index]
+        losses["future_verb"] = -joint.logsumexp(dim=0)
+
+    if event.onset_sec is not None:
+        expected_onset = (joint.flatten().softmax(dim=0) * onset.flatten()).sum()
+        losses["future_onset"] = F.smooth_l1_loss(
+            expected_onset, expected_onset.new_tensor(event.onset_sec)
+        )
+    return losses
+
+
+def compute_entity_loss(
+    predictions: dict[str, Tensor],
+    annotations: dict,
+    weights: EntityLossConfig,
+    *,
+    future_events: Sequence[FutureEvent | None] | None = None,
+    future_config: AnticipationConfig | None = None,
+    earlier: EntityLoss | None = None,
+    verb_indices: tuple[int, ...] | None = None,
+) -> EntityLoss:
+    visibility_logits = predictions["visibility_logits"].float()
+    zero = visibility_logits.sum() * 0
+    sums = {field.name: zero for field in fields(weights) if field.name != "contact"}
+    matched_count = visibility_count = 0
+    future_sums: dict[str, Tensor] = {}
+    future_counts: dict[str, int] = {}
+    reservations = []
+    reservation_ids = []
+    identity_views = []
+    verified_tracks = []
+    if future_events is not None:
+        if future_config is None or len(future_events) != len(visibility_logits):
+            raise ValueError(
+                "Future supervision requires a configuration and one label per window."
+            )
+        joint = future_log_joint(predictions, verb_indices)
+        onset = predictions["future_onset_sec"].float()
+        event_logits = predictions["future_event_logits"].float()
+    for index, visibility in enumerate(visibility_logits):
+        new_frames = predictions.get("new_observation_frames")
+        targets = build_entity_targets(
+            annotations,
+            index,
+            visibility.device,
+            frame_valid=new_frames[index] if new_frames is not None else None,
+        )
+        clip = {
+            name: predictions[name][index]
+            for name in ("mask_logits", "boxes_cxcywh", "visibility_logits")
+        }
+        verified = annotations.get("track_ids_verified")
+        verified_now = verified is not None and bool(verified[index])
+        verified_tracks.append(verified_now)
+        track_history = (
+            verified_now
+            and earlier is not None
+            and earlier.verified_tracks
+            and earlier.verified_tracks[index]
+        )
+        reserved = earlier.reservations[index] if track_history else None
+        if reserved is not None and "entity_prior_ids" in predictions:
+            previous_ids, previous_slots = reserved
+            episode_ids = earlier.reservation_ids[index] if earlier.reservation_ids else None
+            if episode_ids is not None:
+                prior_ids = predictions["entity_prior_ids"][index, previous_slots]
+                current_ids = predictions["entity_ids"][index, previous_slots]
+                same = (episode_ids == prior_ids) & (episode_ids == current_ids)
+                if "entity_lost" in predictions:
+                    same &= ~predictions["entity_lost"][index, previous_slots]
+                reserved = previous_ids[same], previous_slots[same]
+        frame_local = annotations.get("frame_local_instances")
+        slots, tracks = match_entities(
+            clip,
+            targets,
+            weights,
+            reserved=reserved,
+            frame_local=frame_local is not None and bool(frame_local[index]),
+        )
+        matched_ids = targets.instance_ids[tracks]
+        known_ids, known_slots = matched_ids, slots
+        if reserved is not None:
+            old_ids, old_slots = reserved
+            additional = ~torch.isin(matched_ids, old_ids)
+            known_ids = torch.cat((old_ids, matched_ids[additional]))
+            known_slots = torch.cat((old_slots, slots[additional]))
+        reservations.append((known_ids, known_slots))
+        reservation_ids.append(
+            predictions["entity_ids"][index, known_slots] if "entity_ids" in predictions else None
+        )
+        if "identity_patch_features" in predictions:
+            assignment, views = identity_observations(
+                {
+                    name: value[index]
+                    for name, value in predictions.items()
+                    if name in {"identity_patch_features", "entity_patch_logits"}
+                },
+                targets,
+                slots,
+                tracks,
+            )
+            identity_views.append(views)
+            auxiliary = {"entity_assignment": assignment}
+            if track_history:
+                auxiliary["entity_identity"] = identity_consistency(
+                    earlier.identity_views[index], views
+                )
+            for name, values in auxiliary.items():
+                if values.numel():
+                    future_sums[name] = future_sums.get(name, zero) + values.sum()
+                    future_counts[name] = future_counts.get(name, 0) + values.numel()
+
+        event = future_events[index] if future_events is not None else None
+        if event is not None:
+            future = _forecast_losses(
+                event,
+                event_logits[index],
+                joint[index],
+                onset[index],
+                known_ids,
+                known_slots,
+            )
+            if event.noun_index is not None:
+                noun_logits = predictions["future_noun_logits"][index].float().log_softmax(dim=-1)
+                target_logits = (
+                    predictions["future_target_logits"][index].float().log_softmax(dim=-1)
+                )
+                future["future_noun"] = -(
+                    noun_logits[:, event.noun_index] + target_logits
+                ).logsumexp(0)
+            for name, value in future.items():
+                future_sums[name] = future_sums.get(name, zero) + value
+                future_counts[name] = future_counts.get(name, 0) + 1
+
+        visible = targets.visible[:, tracks]
+        positive = torch.zeros_like(visibility, dtype=torch.bool)
+        frames, matches = torch.where(visible)
+        positive[frames, slots[matches]] = True
+        if "contact_logits" in predictions and "contacts" in annotations:
+            frame_slots = [{} for _ in visibility]
+            for frame, slot, instance in zip(
+                frames.tolist(), slots[matches].tolist(), matched_ids[matches].tolist(), strict=True
+            ):
+                frame_slots[frame][instance] = slot
+            contacts = list(
+                contact_rows(annotations["contacts"][index], frame_slots, visibility.shape[1])
+            )
+            if contacts:
+                time, actors, destinations = torch.tensor(contacts, device=visibility.device).T
+                logits = predictions["contact_logits"][index, time, actors].float()
+                future_sums["contact"] = future_sums.get("contact", zero) + F.cross_entropy(
+                    logits, destinations, reduction="sum"
+                )
+                future_counts["contact"] = future_counts.get("contact", 0) + len(contacts)
+        known = positive | targets.exhaustive[:, None]
+        if targets.track_absent is not None:
+            known[:, known_slots] |= targets.track_absent[:, known_ids]
+        sums["visibility"] = sums["visibility"] + F.binary_cross_entropy_with_logits(
+            visibility[known], positive[known].float(), reduction="sum"
+        )
+        visibility_count += visibility[known].numel()
+
+        matched_count += frames.numel()
+        if not frames.numel():
+            continue
+        valid = targets.pixel_valid[frames]
+        mask_logits = clip["mask_logits"][frames, slots[matches]].float()
+        masks = targets.masks[frames, tracks[matches]].float()
+        bce = F.binary_cross_entropy_with_logits(mask_logits, masks, reduction="none")
+        sums["mask_bce"] = (
+            sums["mask_bce"]
+            + (bce.masked_fill(~valid, 0).sum(dim=(-2, -1)) / valid.sum(dim=(-2, -1))).sum()
+        )
+        probabilities = mask_logits.sigmoid().masked_fill(~valid, 0)
+        intersection = (probabilities * masks).sum(dim=(-2, -1))
+        mass = (probabilities + masks).sum(dim=(-2, -1))
+        sums["mask_dice"] = sums["mask_dice"] + (1 - (2 * intersection + 1) / (mass + 1)).sum()
+
+        boxes = clip["boxes_cxcywh"][frames, slots[matches]].float()
+        gt_boxes = targets.boxes_cxcywh[frames, tracks[matches]]
+        sums["box_l1"] = sums["box_l1"] + F.l1_loss(boxes, gt_boxes, reduction="sum")
+        sums["box_giou"] = sums["box_giou"] + generalized_box_iou_loss(
+            box_convert(boxes, in_fmt="cxcywh", out_fmt="xyxy"),
+            box_convert(gt_boxes, in_fmt="cxcywh", out_fmt="xyxy"),
+            reduction="sum",
+        )
+
+    components = {
+        name: value / max(1, visibility_count if name == "visibility" else matched_count)
+        for name, value in sums.items()
+    }
+    total = sum(getattr(weights, name) * value for name, value in components.items())
+    for name, value in future_sums.items():
+        components[name] = value / future_counts[name]
+        if name.startswith("future_"):
+            total = total + components[name] * getattr(
+                future_config, name.removeprefix("future_") + "_weight"
+            )
+        elif name == "contact":
+            total = total + weights.contact * components[name]
+    return EntityLoss(
+        total,
+        components,
+        matched_count,
+        visibility_count,
+        future_counts,
+        reservations,
+        identity_views,
+        reservation_ids,
+        verified_tracks,
+    )

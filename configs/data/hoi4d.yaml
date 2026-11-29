@@ -1,0 +1,13 @@
+root: ${oc.env:HOI4D_ROOT,null}
+
+sequences:
+  train: []
+  val: []
+  test: []
+
+frames_per_window: 8
+frame_stride: 1
+window_stride: 8
+image_size: [288, 512]
+include_depth: false
+target_annotations: null

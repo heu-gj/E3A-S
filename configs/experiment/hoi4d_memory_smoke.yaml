@@ -1,0 +1,24 @@
+# @package _global_
+data:
+  sequences:
+    train: [ZY20210800001/H1/C20/N30/S295/s04/T4]
+    val: [ZY20210800001/H1/C13/N12/S179/s03/T4]
+    test: [ZY20210800002/H2/C1/N01/S336/s02/T1]
+  frames_per_window: 2
+  image_size: [64, 112]
+  window_stride: 1
+
+model:
+  memory:
+    enabled: true
+
+anticipation:
+  enabled: true
+
+training:
+  max_batches_per_epoch: 1
+
+evaluation:
+  max_batches: 1
+
+output_dir: outputs/hoi4d_memory_smoke

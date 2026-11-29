@@ -1,0 +1,387 @@
+import json
+import os
+import warnings
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from uuid import uuid4
+
+import torch
+from omegaconf import OmegaConf
+
+from .artifacts import atomic_output
+from .checkpoint import checkpoint_model_config, load_checkpoint, model_metadata
+from .config import ModelConfig, RunConfig
+from .data import build_dataloader
+from .data.loader import uses_memory
+from .evaluation.loop import EvaluationResult, evaluate
+from .experiments import action_supervised, anticipation_targets, data_sources, resolve_model_config
+from .models import E3A
+from .training.backbone import configure_backbone
+from .training.loop import EpochResult, train_epoch
+from .training.sources import SourceBatches, TrainingSource
+
+
+@dataclass(frozen=True)
+class TrainingResult:
+    last_checkpoint: Path
+    best_checkpoint: Path | None
+    epochs: tuple[EpochResult, ...]
+    validation: EvaluationResult | None
+    optimizer_steps: int
+    validations: dict[str, EvaluationResult] = field(default_factory=dict)
+
+
+def _device(config: RunConfig) -> torch.device:
+    if config.device != "auto":
+        return torch.device(config.device)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def build_model(config: RunConfig) -> E3A:
+    """Build the same model as train(), including a vocabulary resolved on training data."""
+    architecture, _ = resolve_model_config(config, data_sources(config))
+    return _initialize_model(architecture, config.training.seed)
+
+
+def _initialize_model(architecture: ModelConfig, seed: int) -> E3A:
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        return E3A(architecture)
+
+
+def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict:
+    settings = config.training
+    source_data = {
+        name: OmegaConf.to_container(
+            OmegaConf.structured(source.data), resolve=True, enum_to_str=True
+        )
+        for name, source in sources.items()
+    }
+    for source in source_data.values():
+        for key in ("root", "target_annotations", "epic_annotations"):
+            if source[key] is not None:
+                source[key] = os.fspath(source[key])
+    return {
+        "freeze_backbone": settings.freeze_backbone,
+        "backbone_warmup_epochs": settings.backbone_warmup_epochs,
+        "backbone_train_from_layer": settings.backbone_train_from_layer,
+        "learning_rate": settings.learning_rate,
+        "weight_decay": settings.weight_decay,
+        "source_names": list(config.sources),
+        "source_weights": config.source_weights,
+        "selection_source": config.selection_source,
+        "source_data": source_data,
+        "optimization_protocol": {
+            "seed": settings.seed,
+            "loss": asdict(settings.loss),
+            "max_batches_per_epoch": settings.max_batches_per_epoch,
+            "max_grad_norm": settings.max_grad_norm,
+            "batch_size": config.loader.batch_size,
+            "anticipation": asdict(config.anticipation),
+            "evaluation": asdict(config.evaluation),
+        },
+    }
+
+
+def _comparable_contract(contract):
+    sources = {}
+    for name, source in contract.get("source_data", {}).items():
+        source = {"epic_use_visor_train_only": False, **source}
+        root = source.get("root")
+        if source.get("source") in {"visor", "epic_visor"} and root is not None:
+            mapping = Path(root).expanduser() / "frame_mapping.json"
+            if mapping.is_file():
+                source = {**source, "root": str(mapping.resolve().parent)}
+        sources[name] = source
+    return {**contract, "source_data": sources}
+
+
+def _primary_score(result, source, targets):
+    metrics = result.metrics
+    if targets is not None:
+        if metrics["verified_multi_candidate_count"]:
+            return metrics["verified_multi_candidate_joint_accuracy"]
+        if targets.sparse_epic:
+            if targets.nouns:
+                return metrics["future_action_top5_macro_recall"]
+            return metrics["future_verb_top5_macro_recall"]
+        return metrics["future_verb_accuracy_all"]
+    if source.data.source == "egoexo_relations" and (
+        source.data.paired_windows or uses_memory(source)
+    ):
+        return metrics["identity_continuation_accuracy"]
+    if source.data.source == "egoexo_correspondence":
+        return metrics["cross_view_identity_recall"]
+    return metrics["mask_recall"]
+
+
+def train(
+    config: RunConfig, *, model: E3A | None = None, resume_from: str | Path | None = None
+) -> TrainingResult:
+    """Optimize a single E3A over source-aware batches and save full architecture metadata."""
+    settings = config.training
+    if settings.epochs < 1:
+        raise ValueError("training.epochs must be positive.")
+    if settings.max_batches_per_epoch is not None and settings.max_batches_per_epoch < 1:
+        raise ValueError("training.max_batches_per_epoch must be positive.")
+    if settings.backbone_warmup_epochs is not None and settings.backbone_warmup_epochs < 0:
+        raise ValueError("backbone_warmup_epochs must be nonnegative.")
+    torch.manual_seed(settings.seed)
+    device = _device(config)
+
+    configs = data_sources(config)
+    primary = config.selection_source or next(iter(configs))
+    train_loaders = {
+        name: build_dataloader(source, split="train") for name, source in configs.items()
+    }
+    architecture, namespaces = resolve_model_config(config, configs, train_loaders)
+    config = replace(config, model=architecture)
+    contract = _training_contract(config, configs)
+
+    checkpoint = load_checkpoint(resume_from) if resume_from is not None else None
+    run_id = uuid4().hex
+    if checkpoint is not None:
+        run_id = checkpoint.get("run_id", run_id)
+        saved_architecture = checkpoint_model_config(architecture, checkpoint)
+        if model_metadata(saved_architecture) != model_metadata(architecture):
+            raise ValueError("Resume requires the same model architecture and action vocabulary.")
+        if "training_contract" in checkpoint:
+            previous_contract = _comparable_contract(checkpoint["training_contract"])
+            current_contract = _comparable_contract(contract)
+            if "optimization_protocol" not in previous_contract:
+                current_contract.pop("optimization_protocol")
+            if previous_contract != current_contract:
+                raise ValueError("Resume requires the same training and evaluation protocol.")
+        if (saved := checkpoint.get("anticipation")) is not None and (
+            saved["excluded_actions"] != config.anticipation.excluded_actions
+            or saved.get("namespaces", {}) != namespaces
+        ):
+            raise ValueError("Resume requires the same action supervision protocol.")
+
+    if model is None:
+        if (
+            checkpoint is None
+            and architecture.backbone_checkpoint is None
+            and (
+                settings.backbone_warmup_epochs > 0
+                if settings.backbone_warmup_epochs is not None
+                else settings.freeze_backbone
+            )
+        ):
+            warnings.warn(
+                "Training will freeze a randomly initialized VGGT-Ω backbone.", stacklevel=2
+            )
+        initial = replace(architecture, backbone_checkpoint=None) if checkpoint else architecture
+        model = _initialize_model(initial, settings.seed)
+    elif hasattr(model, "config") and model_metadata(model.config) != model_metadata(architecture):
+        raise ValueError(
+            "The supplied model differs from the resolved architecture. Use build_model(config)."
+        )
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint["model"], strict=True)
+    model.to(device)
+    configure_backbone(model, settings, epoch=None)
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(
+        parameters, lr=settings.learning_rate, weight_decay=settings.weight_decay
+    )
+    targets = {
+        name: anticipation_targets(source, architecture, namespaces.get(name))
+        for name, source in configs.items()
+    }
+    val_loaders = {
+        name: build_dataloader(source, split="val")
+        for name, source in configs.items()
+        if source.data.source != "hoi4d" or source.data.sequences.get("val")
+    }
+    training_sources = {
+        name: TrainingSource(
+            train_loaders[name],
+            targets[name],
+            uses_memory(source),
+            source.data.source == "hoi4d" and architecture.geometry.use_registered_depth,
+        )
+        for name, source in configs.items()
+    }
+    train_batches = SourceBatches(training_sources, config.source_weights)
+
+    output_dir = Path(config.output_dir).expanduser()
+    last_path, best_path = output_dir / "last.pt", output_dir / "best.pt"
+    completed = optimizer_steps = 0
+    best_score = best_checkpoint = None
+    log: list[dict] = []
+    if checkpoint is not None:
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        completed, optimizer_steps = checkpoint["epoch"], checkpoint["optimizer_steps"]
+        log = checkpoint["history"]
+        if (
+            Path(resume_from).expanduser().resolve().parent == output_dir.resolve()
+            and best_path.is_file()
+        ):
+            best = load_checkpoint(best_path)
+            if (
+                best.get("run_id") == run_id
+                and best["epoch"] <= completed
+                and best["best_score"] == checkpoint["best_score"]
+            ):
+                best_score, best_checkpoint = best["best_score"], best_path
+            del best
+        del checkpoint
+    if settings.epochs <= completed:
+        raise ValueError(f"training.epochs must exceed the {completed} completed epochs.")
+
+    with atomic_output(output_dir / "config.yaml") as pending:
+        OmegaConf.save(OmegaConf.structured(config), pending, resolve=True)
+
+    history = []
+    validation = None
+    validations = {}
+    for epoch in range(completed + 1, settings.epochs + 1):
+        torch.manual_seed(settings.seed + epoch)
+        configure_backbone(model, settings, epoch=epoch)
+        result = train_epoch(
+            model,
+            train_batches,
+            optimizer,
+            settings,
+            device,
+            anticipation_config=config.anticipation,
+            memory_config=architecture.memory if architecture.memory.enabled else None,
+        )
+        history.append(result)
+        optimizer_steps += result.optimizer_steps
+        validations = {
+            name: evaluate(
+                model,
+                loader,
+                config.evaluation,
+                device,
+                anticipation_targets=targets[name],
+                use_memory=training_sources[name].use_memory,
+            )
+            for name, loader in val_loaders.items()
+        }
+        validation = validations.get(primary)
+        score = (
+            _primary_score(validation, configs[primary], targets[primary]) if validation else None
+        )
+        improved = score is not None and (best_score is None or score > best_score)
+        if improved:
+            best_score = score
+        log.append(
+            {
+                "epoch": epoch,
+                **asdict(result),
+                "validation": validation.metrics if validation is not None else None,
+                "validations": {name: value.metrics for name, value in validations.items()},
+            }
+        )
+        state = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "run_id": run_id,
+            "epoch": epoch,
+            "optimizer_steps": optimizer_steps,
+            "best_score": best_score,
+            "history": log,
+            "model_config": model_metadata(architecture),
+            "training_contract": contract,
+        }
+        if architecture.action_labels:
+            state["anticipation"] = {
+                "labels": architecture.action_labels,
+                "horizon_sec": architecture.anticipation_horizon_sec,
+                "excluded_actions": config.anticipation.excluded_actions,
+                "namespaces": namespaces,
+                "sources": sorted(
+                    {source.data.source for source in configs.values() if action_supervised(source)}
+                ),
+            }
+        with atomic_output(last_path) as pending:
+            torch.save(state, pending)
+        if improved:
+            with atomic_output(best_path) as pending_best:
+                pending_best.unlink()
+                os.link(last_path, pending_best)
+            best_checkpoint = best_path
+        with atomic_output(output_dir / "metrics.json") as pending:
+            pending.write_text(json.dumps(log, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return TrainingResult(
+        last_path, best_checkpoint, tuple(history), validation, optimizer_steps, validations
+    )
+
+
+def _evaluate_split(config, split, model, checkpoint, source):
+    if (model is None) == (checkpoint is None):
+        raise ValueError("Provide exactly one of model or checkpoint.")
+    configs = data_sources(config)
+    name = source or config.selection_source or next(iter(configs))
+    if name not in configs:
+        raise ValueError(f"Unknown evaluation source: {name}.")
+    architecture = config.model
+    if model is None:
+        saved = load_checkpoint(checkpoint)
+        architecture = checkpoint_model_config(config.model, saved)
+        if (metadata := saved.get("anticipation")) is not None:
+            excluded = metadata["excluded_actions"]
+            if (
+                action_supervised(configs[name])
+                and "sources" in metadata
+                and configs[name].data.source not in metadata["sources"]
+            ):
+                raise ValueError("The checkpoint has no action supervision for this dataset.")
+        else:
+            excluded = config.anticipation.excluded_actions
+        model = E3A(architecture)
+        model.load_state_dict(saved["model"], strict=True)
+        del saved
+    else:
+        architecture = getattr(model, "config", architecture)
+        excluded = config.anticipation.excluded_actions
+
+    source_config = replace(
+        configs[name],
+        model=architecture,
+        anticipation=replace(config.anticipation, excluded_actions=excluded),
+    )
+    namespaced = any(
+        label.startswith(("hoi4d/", "epic_visor/")) for label in architecture.action_labels
+    )
+    namespace = source_config.data.source if namespaced else None
+    future_targets = anticipation_targets(source_config, architecture, namespace)
+    loader = build_dataloader(source_config, split=split)
+    device = _device(config)
+    model.to(device)
+    output = Path(config.output_dir).expanduser()
+    if config.sources:
+        output /= name
+    path = output / "test_predictions.jsonl" if split == "test" else None
+    return evaluate(
+        model,
+        loader,
+        config.evaluation,
+        device,
+        path,
+        anticipation_targets=future_targets,
+        use_memory=uses_memory(source_config),
+    )
+
+
+def val(
+    config: RunConfig,
+    *,
+    model: E3A | None = None,
+    checkpoint: str | Path | None = None,
+    source: str | None = None,
+) -> EvaluationResult:
+    return _evaluate_split(config, "val", model, checkpoint, source)
+
+
+def test(
+    config: RunConfig,
+    *,
+    model: E3A | None = None,
+    checkpoint: str | Path | None = None,
+    source: str | None = None,
+) -> EvaluationResult:
+    return _evaluate_split(config, "test", model, checkpoint, source)

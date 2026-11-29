@@ -1,0 +1,9 @@
+# @package _global_
+defaults:
+  - override /data: egoexo_correspondence
+
+model:
+  geometry:
+    enabled: true
+
+output_dir: outputs/egoexo_correspondence

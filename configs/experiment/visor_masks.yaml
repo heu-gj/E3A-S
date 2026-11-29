@@ -1,0 +1,5 @@
+# @package _global_
+defaults:
+  - override /data: visor
+
+output_dir: outputs/visor_masks

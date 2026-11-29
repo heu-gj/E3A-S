@@ -1,0 +1,34 @@
+# @package _global_
+defaults:
+  - joint_egocentric
+  - _self_
+
+sources:
+  hoi4d:
+    sequences:
+      train: [ZY20210800001/H1/C20/N30/S295/s04/T4]
+      val: [ZY20210800001/H1/C13/N12/S179/s03/T4]
+      test: [ZY20210800002/H2/C1/N01/S336/s02/T1]
+    frames_per_window: 2
+    window_stride: 1
+    image_size: [64, 112]
+  visor:
+    sequences:
+      train: [P01_01]
+      val: [P01_107]
+    image_size: [64, 112]
+  egoexo:
+    sequences:
+      train: [0015e453-3227-41b0-bd64-03c134abe054]
+      val: [44d647ce-72d2-4312-b80c-99faea2d017d]
+    image_size: [64, 64]
+model:
+  entity_dim: 32
+training:
+  epochs: 1
+  backbone_warmup_epochs: null
+  backbone_train_from_layer: null
+  max_batches_per_epoch: 4
+evaluation:
+  max_batches: 1
+output_dir: outputs/joint_egocentric_smoke

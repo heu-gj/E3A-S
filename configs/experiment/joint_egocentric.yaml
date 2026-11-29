@@ -1,0 +1,41 @@
+# @package _global_
+sources:
+  hoi4d:
+    source: hoi4d
+    root: ${oc.env:HOI4D_ROOT,/shares2/gaojia/datasets/M3T/HOI4D}
+    frames_per_window: 8
+    window_stride: 4
+  visor:
+    source: visor
+    root: ${oc.env:VISOR_ROOT,/shares2/gaojia/code/E3A/E3A-S/data/VISOR}
+    epic_annotations: ${oc.env:EPIC_ANNOTATIONS,/shares2/gaojia/datasets/LLM/epic/epic-kitchens-100-annotations}
+    hold_out_epic_eval: true
+    frames_per_window: 2
+    window_stride: 2
+  egoexo:
+    source: egoexo_relations
+    root: ${oc.env:EGOEXO4D_ROOT,/shares2/gaojia/datasets/M3T/EgoExo4D}
+    frames_per_window: 4
+    window_stride: 2
+    episode_windows: 3
+    image_size: [288, 288]
+source_weights:
+  hoi4d: 2
+  visor: 1
+  egoexo: 1
+selection_source: hoi4d
+model:
+  predict_contact: true
+  memory:
+    enabled: true
+    retire_after_sec: 6.0
+  geometry:
+    enabled: true
+    align_windows: true
+anticipation:
+  enabled: true
+training:
+  epochs: 2
+  backbone_warmup_epochs: 1
+  backbone_train_from_layer: 20
+output_dir: outputs/joint_egocentric

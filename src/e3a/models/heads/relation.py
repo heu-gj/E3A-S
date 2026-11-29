@@ -1,0 +1,38 @@
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+class EntityRelationHead(nn.Module):
+    """Aggregate directed, visibility-weighted entity relations at each observed frame."""
+
+    def __init__(self, dim: int, *, predict_contact: bool = False) -> None:
+        super().__init__()
+        self.receiver = nn.Linear(dim, dim)
+        self.sender = nn.Linear(dim, dim)
+        self.geometry = nn.Linear(4, dim)
+        self.score = nn.Linear(dim, 1)
+        self.output = nn.LayerNorm(dim)
+        self.contact = nn.Linear(dim, 1) if predict_contact else None
+        self.contact_outside_slots = nn.Linear(dim, 2) if predict_contact else None
+
+    def forward(
+        self, entities: Tensor, boxes: Tensor, visibility_logits: Tensor
+    ) -> tuple[Tensor, Tensor | None]:
+        offsets = boxes.unsqueeze(-3) - boxes.unsqueeze(-2)
+        pairs = torch.tanh(
+            self.receiver(entities).unsqueeze(-2)
+            + self.sender(entities).unsqueeze(-3)
+            + self.geometry(offsets)
+        )
+        slots = boxes.shape[-2]
+        neighbors = ~torch.eye(slots, dtype=torch.bool, device=boxes.device)
+        scores = self.score(pairs).squeeze(-1)
+        weights = scores.sigmoid() * visibility_logits.sigmoid().unsqueeze(-2) * neighbors
+        context = (pairs * weights.unsqueeze(-1)).sum(dim=-2)
+        features = self.output(entities + context / weights.sum(dim=-1, keepdim=True).clamp_min(1))
+        if self.contact is None:
+            return features, None
+        contact = self.contact(pairs).squeeze(-1).masked_fill(~neighbors, -torch.inf)
+        contact = contact + F.logsigmoid(visibility_logits).unsqueeze(-2)
+        return features, torch.cat((contact, self.contact_outside_slots(features)), dim=-1)

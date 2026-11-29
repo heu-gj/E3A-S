@@ -1,0 +1,7 @@
+defaults:
+  - visor
+  - _self_
+
+source: epic_visor
+epic_gap_sec: 1.0
+epic_lookback_sec: 5.0

@@ -1,0 +1,314 @@
+import math
+from copy import deepcopy
+from dataclasses import replace
+
+import torch
+from torch import Tensor, nn
+
+from ..config import ModelConfig
+from ..geometry.alignment import align_windows
+from ..geometry.entity_state import (
+    background_patches,
+    commit_geometry,
+    entity_geometry_features,
+    fine_patch_points,
+    measure_entities,
+)
+from .backbones import VGGTOmegaBackbone
+from .entity_interaction import EntityInteraction
+from .entity_memory import EntityMemory, EntityMemoryUpdate
+from .heads import EntityHead
+from .heads.anticipation import AnticipationHead
+from .heads.coarse_geometry import CoarseGeometryHead
+from .heads.relation import EntityRelationHead
+
+
+class E3A(nn.Module):
+    """Run E3A on one observation window."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.config = config = deepcopy(config)
+        if config.num_entity_queries < 1:
+            raise ValueError("num_entity_queries must be positive.")
+        if config.geometry.use_registered_depth and not config.geometry.enabled:
+            raise ValueError("Registered depth supervision requires enabled geometry.")
+        self.action_labels = tuple(config.action_labels)
+        self.noun_labels = tuple(config.noun_labels)
+        for labels in (self.action_labels, self.noun_labels):
+            if len(set(labels)) != len(labels) or any(
+                not name.strip() or name != name.strip().casefold() for name in labels
+            ):
+                raise ValueError("Action and noun vocabularies require unique normalized labels.")
+        if self.noun_labels and not self.action_labels:
+            raise ValueError("Noun prediction requires an anticipation vocabulary.")
+        self.anticipation_horizon_sec = config.anticipation_horizon_sec
+        if not math.isfinite(self.anticipation_horizon_sec) or self.anticipation_horizon_sec <= 0:
+            raise ValueError("anticipation_horizon_sec must be finite and positive.")
+        self.backbone = VGGTOmegaBackbone(
+            config.backbone_checkpoint, autocast=config.backbone_autocast
+        )
+        self.write_scene_registers = config.write_scene_registers
+        self.entity_queries = nn.Parameter(
+            torch.empty(config.num_entity_queries, config.entity_dim)
+        )
+        nn.init.normal_(self.entity_queries, std=0.02)
+        self.time_projection = nn.Linear(1, config.entity_dim, bias=False)
+        self.entity_interactions = nn.ModuleDict(
+            {
+                str(layer): EntityInteraction(
+                    self.backbone.token_dim, config.entity_dim, config.entity_attention_heads
+                )
+                for layer in (14, 20)
+            }
+        )
+        self.entity_head = EntityHead(config.entity_dim, self.backbone.pixel_dim)
+        self.geometry_config = config.geometry
+        geometry = self.geometry_config
+        if geometry.align_windows and not (
+            geometry.enabled and geometry.use_hints and config.memory.enabled
+        ):
+            raise ValueError(
+                "Window alignment requires coarse geometry and persistent entity memory."
+            )
+        if geometry.enabled and not (
+            0 <= geometry.min_patch_confidence <= 1
+            and 0 < geometry.mask_threshold <= 1
+            and 0 <= geometry.visibility_threshold <= 1
+            and 0 < geometry.foreground_threshold <= 1
+            and 0 <= geometry.attention_strength < math.inf
+            and geometry.anchor_frames > 0
+            and geometry.anchor_points_per_frame > 0
+            and geometry.min_inliers >= 3
+            and 0 < geometry.min_inlier_ratio <= 1
+            and 0 < geometry.min_static_coverage <= 1
+            and 0 < geometry.alignment_tolerance < math.inf
+            and 0 <= geometry.coarse_weight < math.inf
+            and 0 <= geometry.entity_center_weight < math.inf
+        ):
+            raise ValueError("Invalid geometry thresholds or anchor budget.")
+        self.coarse_geometry = (
+            CoarseGeometryHead(self.backbone.token_dim) if geometry.enabled else None
+        )
+        self.memory_update = (
+            EntityMemoryUpdate(self.backbone.token_dim, config.entity_dim, config.memory)
+            if config.memory.enabled
+            else None
+        )
+        self.relation_head = (
+            EntityRelationHead(config.entity_dim, predict_contact=config.predict_contact)
+            if self.action_labels or config.predict_contact
+            else None
+        )
+        if self.relation_head is not None:
+            self.geometry_relation = (
+                nn.Linear(8, config.entity_dim, bias=False) if geometry.enabled else None
+            )
+        if self.action_labels:
+            self.anticipation_head = AnticipationHead(
+                config.entity_dim,
+                len(self.action_labels),
+                self.anticipation_horizon_sec,
+                len(self.noun_labels),
+            )
+
+    def forward(
+        self,
+        rgb: Tensor,
+        frame_timestamps_sec: Tensor,
+        memory: EntityMemory | None = None,
+        *,
+        forecast_context: Tensor | None = None,
+        use_memory: bool | None = None,
+        view_indices: Tensor | None = None,
+    ) -> tuple[dict[str, Tensor], EntityMemory | None]:
+        """Predict scene geometry and entities for one window."""
+        if frame_timestamps_sec.ndim != 2 or frame_timestamps_sec.shape != rgb.shape[:2]:
+            raise ValueError("frame_timestamps_sec must match the RGB batch and frame dimensions.")
+        memory_update = (
+            self.memory_update if use_memory is not False and view_indices is None else None
+        )
+        if (memory is not None or use_memory is True) and memory_update is None:
+            raise ValueError("Enable entity memory before passing an episode state.")
+        if view_indices is not None:
+            times = frame_timestamps_sec
+            pattern = torch.arange(times.shape[1], device=view_indices.device) % 2
+            if (
+                times.shape[1] % 2
+                or view_indices.shape != times.shape
+                or not (view_indices == pattern).all()
+                or not (times[:, ::2] == times[:, 1::2]).all()
+            ):
+                raise ValueError(
+                    "Synchronized input expects alternating ego/exo views at each time."
+                )
+            frame_times = times[:, ::2]
+        else:
+            frame_times = frame_timestamps_sec
+        increasing = frame_times[:, 1:] > frame_times[:, :-1]
+        if not (torch.isfinite(frame_times).all() & increasing.all()):
+            raise ValueError("Observation times must be finite and strictly increasing.")
+
+        relative_time = frame_timestamps_sec - frame_timestamps_sec[:, -1:]
+        time_embedding = self.time_projection(relative_time.to(self.entity_queries).unsqueeze(-1))
+        entities = self.entity_queries + time_embedding.unsqueeze(2)
+        timestamps = frame_timestamps_sec.to(device=entities.device)
+        patches = None
+        coarse = None
+        coarse_alignment = None
+        geometry = self.geometry_config
+        previous = None
+        geometry_context = None
+        grid = None
+        if geometry.enabled:
+            grid = tuple(size // self.backbone.patch_size for size in rgb.shape[-2:])
+        if memory_update is not None:
+            initial_queries = self.entity_queries.expand(rgb.shape[0], -1, -1)
+            if memory is None:
+                memory = memory_update.initial(initial_queries, timestamps)
+            elif (
+                memory.identity.shape != entities[:, 0].shape
+                or memory.identity.device != entities.device
+                or not (timestamps[:, -1] > memory.cutoff_sec).all()
+            ):
+                raise ValueError("Episode memory must match the batch and precede the new cutoff.")
+            memory = memory_update.prepare(memory, initial_queries, timestamps)
+            previous = memory.geometry
+            first_novel = timestamps.masked_fill(
+                timestamps <= memory.cutoff_sec[:, None], torch.inf
+            ).amin(dim=1)
+            entities = entities + memory_update.read_tokens(memory, first_novel).unsqueeze(1)
+            if previous is not None:
+                active = (memory.ids > 0) & (
+                    first_novel[:, None] - memory.last_seen_sec
+                    <= memory_update.config.lost_after_sec
+                )
+                geometry_context = replace(
+                    previous, coarse_center_valid=previous.coarse_center_valid & active
+                )
+
+        def interact(layer: int, tokens: Tensor, patch_token_start: int) -> Tensor:
+            nonlocal entities, patches, coarse, coarse_alignment
+            if layer == 11:
+                if memory_update is not None:
+                    patches = memory_update.patch_features(tokens[:, :, patch_token_start:])
+                if self.coarse_geometry is not None:
+                    coarse = self.coarse_geometry(tokens, patch_token_start, grid)
+                    if previous is not None and geometry.align_windows:
+                        valid = coarse["coarse_valid"] & (
+                            coarse["coarse_confidence_logits"].sigmoid()
+                            >= geometry.min_patch_confidence
+                        )
+                        coarse_alignment = align_windows(
+                            coarse["coarse_points"],
+                            valid,
+                            timestamps,
+                            previous,
+                            geometry,
+                            coarse=True,
+                        )
+            layer_key = str(layer)
+            if layer_key in self.entity_interactions:
+                tokens, entities = self.entity_interactions[layer_key](
+                    tokens,
+                    entities,
+                    patch_token_start,
+                    write_scene_registers=self.write_scene_registers,
+                    geometry=coarse if geometry.use_hints else None,
+                    geometry_config=geometry,
+                    previous=geometry_context,
+                    alignment=coarse_alignment,
+                )
+            return tokens
+
+        predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
+        dense_features = predictions.pop("dense_features")
+        predictions["entity_tokens"] = entities
+        predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:]))
+        if memory_update is not None:
+            if patches is None:
+                raise RuntimeError("Entity memory requires the VGGT-Ω layer 11 patch features.")
+            memory, diagnostics = memory_update.commit(
+                memory,
+                entities,
+                patches,
+                predictions["visibility_logits"],
+                timestamps,
+                initial_queries=initial_queries,
+            )
+            predictions.update(diagnostics)
+        if geometry.enabled:
+            if coarse is None:
+                raise RuntimeError("Coarse geometry requires VGGT-Ω layer 11 tokens.")
+            predictions.update(coarse)
+            measure_entities(predictions, geometry)
+            if memory is not None and geometry.align_windows:
+                fine, valid = fine_patch_points(predictions, grid)
+                static = background_patches(predictions, grid, geometry.foreground_threshold)
+                alignment = (
+                    align_windows(
+                        fine, valid & static, timestamps, previous, geometry, coarse=False
+                    )
+                    if previous is not None
+                    else None
+                )
+                predictions["coarse_alignment_valid"] = (
+                    coarse_alignment.valid
+                    if coarse_alignment is not None
+                    else torch.zeros_like(timestamps[:, 0], dtype=torch.bool)
+                )
+                predictions["fine_alignment_valid"] = (
+                    alignment.valid
+                    if alignment is not None
+                    else torch.zeros_like(predictions["coarse_alignment_valid"])
+                )
+                predictions["alignment_attempted"] = (
+                    (previous.timestamps[:, :, None] == timestamps[:, None, :]).any(dim=(1, 2))
+                    if previous is not None and previous.grid == grid
+                    else torch.zeros_like(predictions["fine_alignment_valid"])
+                )
+                if alignment is not None:
+                    predictions.update(
+                        previous_from_current_scale=alignment.scale,
+                        previous_from_current_rotation=alignment.rotation,
+                        previous_from_current_translation=alignment.translation,
+                    )
+                updated_geometry = commit_geometry(
+                    predictions, timestamps, fine, valid, geometry, previous, alignment
+                )
+                memory = replace(memory, geometry=updated_geometry)
+        if self.relation_head is not None:
+            relation_entities = entities
+            if self.geometry_relation is not None and geometry.use_hints:
+                reference_depth = None
+                if previous is not None:
+                    reference_depth = (
+                        previous.fine_anchors.norm(dim=-1).flatten(1).median(dim=1).values
+                    )
+                features = entity_geometry_features(predictions, reference_depth)
+                relation_entities = entities + self.geometry_relation(features.to(entities))
+            relations, contact = self.relation_head(
+                relation_entities, predictions["boxes_cxcywh"], predictions["visibility_logits"]
+            )
+            predictions["entity_relation_features"] = relations
+            if contact is not None:
+                predictions["contact_logits"] = contact
+        if self.action_labels:
+            predictions["forecast_context"] = relations.mean(dim=(1, 2))
+            forecast_features = relations
+            target_presence = None
+            if memory is not None:
+                forecast_features = relations + memory_update.read_tokens(memory).unsqueeze(1)
+                target_presence = (
+                    memory.presence.masked_fill(diagnostics["entity_lost"], 0)
+                    if self.training
+                    else (memory.ids > 0) & ~diagnostics["entity_lost"]
+                )
+            if forecast_context is not None:
+                forecast_features = forecast_features + forecast_context[:, None, None]
+            predictions.update(
+                self.anticipation_head(
+                    forecast_features, predictions["visibility_logits"], target_presence
+                )
+            )
+        return predictions, memory

@@ -1,0 +1,161 @@
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from hydra import compose, initialize_config_dir
+from hydra.core.config_store import ConfigStore
+from omegaconf import OmegaConf
+
+
+@dataclass
+class DataConfig:
+    source: str = "hoi4d"
+    root: Path | None = None
+    sequences: dict[str, list[str]] = field(
+        default_factory=lambda: {"train": [], "val": [], "test": []}
+    )
+    frames_per_window: int = 8
+    frame_stride: int = 1
+    window_stride: int = 8
+    image_size: list[int] | None = field(default_factory=lambda: [288, 512])
+    include_depth: bool = False
+    target_annotations: Path | None = None
+    epic_annotations: Path | None = None
+    epic_gap_sec: float = 1.0
+    epic_lookback_sec: float = 5.0
+    hold_out_epic_eval: bool = False
+    epic_use_visor_train_only: bool = False
+    paired_windows: bool = False
+    use_memory: bool | None = None
+    episode_windows: int = 2
+    exhaustive_motion_masks: bool = False
+    supervise_actions: bool | None = None
+
+
+HOI4DConfig = DataConfig
+
+
+@dataclass
+class LoaderConfig:
+    batch_size: int = 1
+    num_workers: int = 0
+    pin_memory: bool = False
+
+
+@dataclass
+class MemoryConfig:
+    enabled: bool = False
+    birth_threshold: float = 0.35
+    observation_threshold: float = 0.25
+    identity_write_rate: float = 0.2
+    lost_after_sec: float = 2.0
+    retire_after_sec: float | None = None
+    reid_similarity: float = 0.7
+    identity_weight: float = 1.0
+    assignment_weight: float = 1.0
+
+
+@dataclass
+class GeometryConfig:
+    enabled: bool = False
+    use_hints: bool = True
+    align_windows: bool = False
+    min_patch_confidence: float = 0.4
+    mask_threshold: float = 0.5
+    visibility_threshold: float = 0.5
+    foreground_threshold: float = 0.55
+    attention_strength: float = 2.0
+    anchor_frames: int = 4
+    anchor_points_per_frame: int = 128
+    min_inliers: int = 8
+    min_inlier_ratio: float = 0.6
+    min_static_coverage: float = 0.2
+    alignment_tolerance: float = 0.08
+    coarse_weight: float = 1.0
+    use_registered_depth: bool = False
+    entity_center_weight: float = 1.0
+
+
+@dataclass
+class ModelConfig:
+    backbone_checkpoint: Path | None = None
+    backbone_autocast: bool = False
+    num_entity_queries: int = 16
+    entity_dim: int = 256
+    entity_attention_heads: int = 8
+    write_scene_registers: bool = True
+    predict_contact: bool = False
+    action_labels: list[str] = field(default_factory=list)
+    noun_labels: list[str] = field(default_factory=list)
+    anticipation_horizon_sec: float = 2.0
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
+    geometry: GeometryConfig = field(default_factory=GeometryConfig)
+
+
+@dataclass
+class AnticipationConfig:
+    enabled: bool = False
+    predict_nouns: bool = False
+    excluded_actions: list[str] = field(default_factory=lambda: ["rest", "stop"])
+    event_weight: float = 1.0
+    verb_weight: float = 1.0
+    target_weight: float = 1.0
+    onset_weight: float = 1.0
+    noun_weight: float = 1.0
+
+
+@dataclass
+class EntityLossConfig:
+    mask_bce: float = 1.0
+    mask_dice: float = 1.0
+    box_l1: float = 5.0
+    box_giou: float = 2.0
+    visibility: float = 1.0
+    contact: float = 1.0
+
+
+@dataclass
+class TrainingConfig:
+    epochs: int = 1
+    learning_rate: float = 1e-4
+    weight_decay: float = 0.01
+    max_grad_norm: float | None = None
+    freeze_backbone: bool = True
+    backbone_warmup_epochs: int | None = None
+    backbone_train_from_layer: int | None = None
+    seed: int = 42
+    max_batches_per_epoch: int | None = None
+    loss: EntityLossConfig = field(default_factory=EntityLossConfig)
+
+
+@dataclass
+class EvaluationConfig:
+    visibility_threshold: float = 0.5
+    mask_threshold: float = 0.5
+    iou_threshold: float = 0.5
+    max_batches: int | None = None
+
+
+@dataclass
+class RunConfig:
+    data: DataConfig = field(default_factory=DataConfig)
+    loader: LoaderConfig = field(default_factory=LoaderConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    training: TrainingConfig = field(default_factory=TrainingConfig)
+    evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
+    anticipation: AnticipationConfig = field(default_factory=AnticipationConfig)
+    device: str = "auto"
+    output_dir: Path = Path("outputs/e3a")
+    sources: dict[str, DataConfig] = field(default_factory=dict)
+    source_weights: dict[str, int] = field(default_factory=dict)
+    selection_source: str | None = None
+
+
+def load_config(config_dir: str | Path, *, overrides: Sequence[str] = ()) -> RunConfig:
+    """Compose an experiment without a command-line or global Hydra session."""
+    ConfigStore.instance().store(name="e3a_schema", node=RunConfig)
+    with initialize_config_dir(
+        config_dir=str(Path(config_dir).expanduser().resolve()), version_base="1.3"
+    ):
+        config = compose(config_name="config", overrides=list(overrides))
+    return OmegaConf.to_object(config)

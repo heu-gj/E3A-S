@@ -1,0 +1,60 @@
+import torch
+from torch import Tensor, nn
+
+
+class AnticipationHead(nn.Module):
+    """Predict the next interaction from observed entity relations and an unlocalized option."""
+
+    def __init__(self, dim: int, num_actions: int, horizon_sec: float, num_nouns: int = 0) -> None:
+        super().__init__()
+        self.horizon_sec = horizon_sec
+        self.temporal_score = nn.Linear(dim, 1)
+        self.scene_context = nn.Linear(dim, dim)
+        self.event = nn.Linear(dim, 1)
+        self.target = nn.Linear(dim, 1)
+        self.verb = nn.Linear(dim, num_actions)
+        self.onset = nn.Linear(dim, num_actions)
+        self.noun = nn.Linear(dim, num_nouns) if num_nouns else None
+
+    def forward(
+        self, relations: Tensor, visibility_logits: Tensor, target_presence: Tensor | None = None
+    ) -> dict[str, Tensor]:
+        reliability = visibility_logits.sigmoid()
+        time_weights = (
+            self.temporal_score(relations).squeeze(-1) + reliability.clamp_min(1e-6).log()
+        ).softmax(dim=1)
+        entities = (relations * time_weights.unsqueeze(-1)).sum(dim=1)
+        presence = reliability.amax(dim=1)
+        pooled = (entities * presence.unsqueeze(-1)).sum(dim=1)
+        pooled = pooled / presence.sum(dim=1, keepdim=True).clamp_min(1e-6)
+        scene = self.scene_context(pooled)
+        candidates = torch.cat((entities, scene.unsqueeze(1)), dim=1)
+        targets = self.target(candidates).squeeze(-1)
+        if target_presence is not None:
+            foreground = targets[:, :-1] + target_presence.float().clamp_min(1e-6).log()
+            if not self.training:
+                foreground = foreground.masked_fill(target_presence == 0, -torch.inf)
+            targets = torch.cat((foreground, targets[:, -1:]), dim=1)
+        predictions = {
+            "future_event_logits": self.event(scene).squeeze(-1),
+            "future_target_logits": targets,
+            "future_verb_logits": self.verb(candidates),
+            "future_onset_sec": self.onset(candidates).sigmoid() * self.horizon_sec,
+        }
+        if self.noun is not None:
+            predictions["future_noun_logits"] = self.noun(candidates)
+        return predictions
+
+
+def future_log_joint(
+    predictions: dict[str, Tensor], verb_indices: tuple[int, ...] | None = None
+) -> Tensor:
+    """Log P(target, verb | future event). The last target is unlocalized."""
+    targets = predictions["future_target_logits"].float().log_softmax(dim=-1)
+    logits = predictions["future_verb_logits"].float()
+    if verb_indices is not None and len(verb_indices) != logits.shape[-1]:
+        valid = torch.zeros(logits.shape[-1], device=logits.device, dtype=torch.bool)
+        valid[list(verb_indices)] = True
+        logits = logits.masked_fill(~valid, -torch.inf)
+    verbs = logits.log_softmax(dim=-1)
+    return targets.unsqueeze(-1) + verbs

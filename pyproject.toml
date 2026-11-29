@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "e3a"
+version = "1.0.0"
+description = "Entity-grounded 3D action anticipation"
+requires-python = ">=3.10"
+dependencies = [
+    "hydra-core>=1.3,<1.4",
+    "numpy",
+    "opencv-python",
+    "Pillow",
+    "scipy",
+    "torch>=2.6",
+    "torchvision>=0.21",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+egoexo = ["ego4d>=1.7.3", "pycocotools"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

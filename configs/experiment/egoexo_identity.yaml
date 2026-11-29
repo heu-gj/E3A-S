@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - override /data: egoexo_relations
+
+model:
+  memory:
+    enabled: true
+  geometry:
+    enabled: true
+    align_windows: true
+
+output_dir: outputs/egoexo_identity

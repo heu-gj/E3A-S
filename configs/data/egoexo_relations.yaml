@@ -1,0 +1,7 @@
+source: egoexo_relations
+root: ${oc.env:EGOEXO4D_ROOT,/shares2/gaojia/datasets/M3T/EgoExo4D}
+frames_per_window: 4
+frame_stride: 1
+window_stride: 2
+image_size: [288, 288]
+paired_windows: true

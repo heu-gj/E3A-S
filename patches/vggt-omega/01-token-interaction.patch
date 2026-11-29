@@ -1,0 +1,70 @@
+--- a/vggt_omega/models/aggregator.py
++++ b/vggt_omega/models/aggregator.py
+@@ -4,6 +4,8 @@
+ # This source code is licensed under the license found in the
+ # LICENSE file in the root directory of this source tree.
+ 
++from collections.abc import Callable
++
+ import torch
+ import torch.nn as nn
+ from torch.utils.checkpoint import checkpoint
+@@ -15,6 +17,7 @@
+ 
+ _RESNET_MEAN = [0.485, 0.456, 0.406]
+ _RESNET_STD = [0.229, 0.224, 0.225]
++TokenInteraction = Callable[[int, torch.Tensor, int], torch.Tensor]
+ 
+ 
+ class Aggregator(nn.Module):
+@@ -114,6 +117,8 @@
+     def forward(
+         self,
+         images: torch.Tensor,
++        *,
++        token_interaction: TokenInteraction | None = None,
+     ) -> tuple[list[torch.Tensor | None], int]:
+         batch_size, num_frames, num_channels, height, width = images.shape
+         if num_channels != 3:
+@@ -160,6 +165,8 @@
+                 block_idx,
+                 self.inter_frame_attention_types[block_idx],
+             )
++            if token_interaction is not None:
++                tokens = token_interaction(block_idx, tokens, self.patch_token_start)
+             if block_idx in self.cached_layer_indices:
+                 outputs.append(torch.cat([frame_tokens, tokens], dim=-1))
+             else:
+--- a/vggt_omega/models/vggt_omega.py
++++ b/vggt_omega/models/vggt_omega.py
+@@ -10,7 +10,7 @@
+ import torch
+ import torch.nn as nn
+ 
+-from vggt_omega.models.aggregator import Aggregator
++from vggt_omega.models.aggregator import Aggregator, TokenInteraction
+ from vggt_omega.models.heads import CameraHead, DenseHead, TextAlignmentHead
+ 
+ 
+@@ -36,7 +36,9 @@
+         self.dense_head = DenseHead(dim_in=2 * embed_dim, patch_size=patch_size) if enable_depth else None
+         self.text_alignment_head = TextAlignmentHead(dim_in=2 * embed_dim) if enable_alignment else None
+ 
+-    def forward(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
++    def forward(
++        self, images: torch.Tensor, *, token_interaction: TokenInteraction | None = None
++    ) -> dict[str, torch.Tensor]:
+         if len(images.shape) == 4:
+             images = images.unsqueeze(0)
+ 
+@@ -46,7 +48,9 @@
+         else:
+             aggregator_context = contextlib.nullcontext()
+         with aggregator_context:
+-            aggregated_tokens_list, patch_token_start = self.aggregator(images)
++            aggregated_tokens_list, patch_token_start = self.aggregator(
++                images, token_interaction=token_interaction
++            )
+ 
+         final_tokens = aggregated_tokens_list[-1]
+         if final_tokens is None:

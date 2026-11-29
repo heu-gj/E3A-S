@@ -1,0 +1,79 @@
+import torch
+from scipy.optimize import linear_sum_assignment
+from torch import Tensor
+from torch.nn import functional as F
+from torchvision.ops import box_convert, generalized_box_iou
+
+from ..config import EntityLossConfig
+from ..data.entity_targets import EntityTargets
+
+
+@torch.no_grad()
+def match_entities(
+    prediction: dict[str, Tensor],
+    targets: EntityTargets,
+    weights: EntityLossConfig,
+    reserved: tuple[Tensor, Tensor] | None = None,
+    *,
+    frame_local: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Assign each labeled track to one slot for the entire observation window."""
+    logits = prediction["mask_logits"].float()
+    num_slots = logits.shape[1]
+    num_tracks = targets.visible.shape[1]
+    cost = logits.new_zeros((num_slots, num_tracks))
+    frame_slots, frame_tracks = [], []
+
+    for frame, visible in enumerate(targets.visible):
+        if not visible.any():
+            continue
+        valid = targets.pixel_valid[frame]
+        frame_logits = logits[frame, :, valid]
+        masks = targets.masks[frame, visible][:, valid].float()
+        probabilities = frame_logits.sigmoid()
+        bce = F.softplus(frame_logits).mean(dim=-1, keepdim=True)
+        bce = bce - (frame_logits @ masks.T) / frame_logits.shape[-1]
+        intersection = probabilities @ masks.T
+        mass = probabilities.sum(dim=-1, keepdim=True) + masks.sum(dim=-1)
+        dice = 1 - (2 * intersection + 1) / (mass + 1)
+
+        boxes = prediction["boxes_cxcywh"][frame].float()
+        gt_boxes = targets.boxes_cxcywh[frame, visible]
+        l1 = torch.cdist(boxes, gt_boxes, p=1)
+        giou = generalized_box_iou(
+            box_convert(boxes, in_fmt="cxcywh", out_fmt="xyxy"),
+            box_convert(gt_boxes, in_fmt="cxcywh", out_fmt="xyxy"),
+        )
+        visibility = F.softplus(-prediction["visibility_logits"][frame].float())[:, None]
+        frame_cost = (
+            weights.mask_bce * bce
+            + weights.mask_dice * dice
+            + weights.box_l1 * l1
+            + weights.box_giou * (1 - giou)
+            + weights.visibility * visibility
+        )
+        if frame_local:
+            slots, tracks = linear_sum_assignment(frame_cost.cpu().numpy())
+            frame_slots.append(torch.as_tensor(slots, device=logits.device))
+            frame_tracks.append(torch.where(visible)[0][tracks])
+        else:
+            cost[:, visible] += frame_cost
+
+    if frame_local and frame_slots:
+        return torch.cat(frame_slots), torch.cat(frame_tracks)
+
+    cost = cost / targets.visible.sum(dim=0).clamp_min(1)
+    free = torch.ones(num_slots, dtype=torch.bool, device=logits.device)
+    new = torch.ones(num_tracks, dtype=torch.bool, device=logits.device)
+    fixed_slots = fixed_tracks = torch.empty(0, dtype=torch.long, device=logits.device)
+    if reserved is not None:
+        previous_ids, previous_slots = reserved
+        free[previous_slots] = False
+        old, fixed_tracks = torch.where(previous_ids[:, None] == targets.instance_ids[None])
+        fixed_slots = previous_slots[old]
+        new[fixed_tracks] = False
+    free_slots, new_tracks = torch.where(free)[0], torch.where(new)[0]
+    slots, tracks = linear_sum_assignment(cost[free_slots[:, None], new_tracks].cpu().numpy())
+    return torch.cat((fixed_slots, free_slots[slots])), torch.cat(
+        (fixed_tracks, new_tracks[tracks])
+    )
