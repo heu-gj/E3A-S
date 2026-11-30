@@ -1,0 +1,21 @@
+# @package _global_
+defaults:
+  - epic_visor_actions
+  - _self_
+
+device: cuda
+data:
+  image_size: [432, 768]
+  frames_per_window: 8
+  epic_lookback_sec: 8.0
+loader:
+  pin_memory: true
+model:
+  backbone_checkpoint: ${oc.env:VGGT_OMEGA_CHECKPOINT,/shares2/gaojia/code/Omega/OmegaM3T-v1.7.1-modular/pretrained/vggt-omega/vggt_omega_1b_512.pt}
+  backbone_autocast: true
+  geometry:
+    enabled: true
+    use_hints: false
+training:
+  freeze_backbone: true
+output_dir: outputs/epic_visor_actions_432x768

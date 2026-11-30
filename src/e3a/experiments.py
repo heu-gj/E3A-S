@@ -6,14 +6,23 @@ from torch.utils.data import DataLoader
 
 from .config import DataConfig, ModelConfig, RunConfig
 from .data import build_dataset
+from .data.action_segmentation import hoi4d_segmentation_manifest, segmentation_supervised
 from .data.anticipation import AnticipationTargets, training_action_labels
 
 
 def data_sources(config: RunConfig) -> dict[str, RunConfig]:
+    def with_manifest(data: DataConfig) -> DataConfig:
+        manifest = hoi4d_segmentation_manifest(data)
+        if manifest is None:
+            return data
+        return replace(
+            data, sequences={split: list(rows) for split, rows in manifest.splits.items()}
+        )
+
     if not config.sources:
         if config.source_weights or config.selection_source is not None:
             raise ValueError("source_weights and selection_source require named data sources.")
-        return {config.data.source: config}
+        return {config.data.source: replace(config, data=with_manifest(config.data))}
     if config.selection_source is not None and config.selection_source not in config.sources:
         raise ValueError("selection_source must match a configured source name.")
     if not all(
@@ -27,7 +36,8 @@ def data_sources(config: RunConfig) -> dict[str, RunConfig]:
     ):
         raise ValueError("Hold out EPIC evaluation videos from VISOR when using both sources.")
     splits = {}
-    for data in config.sources.values():
+    sources = {name: with_manifest(data) for name, data in config.sources.items()}
+    for data in sources.values():
         family = "egoexo" if data.source.startswith("egoexo_") else data.source
         for split, ids in data.sequences.items():
             for sequence in ids:
@@ -42,7 +52,7 @@ def data_sources(config: RunConfig) -> dict[str, RunConfig]:
             if shares_visor_media and data.source == "epic_visor"
             else data,
         )
-        for name, data in config.sources.items()
+        for name, data in sources.items()
     }
 
 
@@ -94,7 +104,35 @@ def resolve_model_config(
                 raise ValueError("No EPIC training noun labels found.")
     elif nouns:
         raise ValueError("Explicit noun labels require anticipation.predict_nouns=true.")
-    architecture = replace(config.model, action_labels=labels, noun_labels=nouns)
+    seg_sources = [source for source in sources.values() if segmentation_supervised(source)]
+    if config.segmentation.enabled and not seg_sources:
+        raise ValueError("Enable a HOI4D source with action segmentation supervision.")
+    seg_labels = tuple(config.model.segmentation_labels)
+    for source in seg_sources:
+        manifest = hoi4d_segmentation_manifest(source.data)
+        if manifest is not None:
+            if seg_labels and seg_labels != manifest.labels:
+                raise ValueError(
+                    "The segmentation vocabulary must follow the manifest class order."
+                )
+            seg_labels = manifest.labels
+    if seg_sources and not seg_labels:
+        seg_labels = tuple(
+            sorted(
+                {
+                    label
+                    for source in seg_sources
+                    for label in training_action_labels(source, include_all=True)
+                }
+            )
+        )
+        if not seg_labels:
+            raise ValueError("No labeled training actions found for action segmentation.")
+    if seg_labels and not config.segmentation.enabled:
+        raise ValueError("Segmentation labels require segmentation.enabled=true.")
+    architecture = replace(
+        config.model, action_labels=labels, noun_labels=nouns, segmentation_labels=list(seg_labels)
+    )
     if any(
         not any(label.startswith(f"{namespace}/") for label in labels)
         for namespace in namespaces.values()

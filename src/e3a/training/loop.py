@@ -4,11 +4,13 @@ from itertools import islice
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
-from ..config import AnticipationConfig, MemoryConfig, TrainingConfig
+from ..config import ActionSegmentationConfig, AnticipationConfig, MemoryConfig, TrainingConfig
+from ..data.action_segmentation import segmentation_targets
 from ..data.anticipation import AnticipationTargets
-from ..models.episode import forward_window
+from ..models.episode import forecast_slot_valid, forward_window, remember_frame_ids
 from .backbone import configure_backbone_mode
 from .geometry import geometry_losses
 from .losses import compute_entity_loss
@@ -37,12 +39,15 @@ def train_epoch(
     memory_config: MemoryConfig | None = None,
     use_memory: bool | None = None,
     registered_depth: bool | None = None,
+    segmentation_config: ActionSegmentationConfig | None = None,
 ) -> EpochResult:
     model.train()
     geometry_config = getattr(model, "geometry_config", None)
     configure_backbone_mode(model)
 
     weights = vars(config.loss).copy()
+    if segmentation_config is not None and segmentation_config.enabled:
+        weights["action_segmentation"] = segmentation_config.weight
     if anticipation_config is not None:
         weights.update(
             {
@@ -87,7 +92,13 @@ def train_epoch(
     if isinstance(loader, SourceBatches):
         batches = iter(loader)
     else:
-        source = TrainingSource(loader, anticipation_targets, use_memory, registered_depth)
+        source = TrainingSource(
+            loader,
+            anticipation_targets,
+            use_memory,
+            registered_depth,
+            "action_segmentation" in weights,
+        )
         batches = (("default", source, batch) for batch in loader)
     for source_name, source, batch in islice(batches, config.max_batches_per_epoch):
         optimizer.zero_grad(set_to_none=True)
@@ -96,9 +107,11 @@ def train_epoch(
         windows = batch if pair else (batch,)
         memory = None
         earlier = None
+        frame_history = []
         previous_cutoff = forecast_context = None
         batch_sums = {}
         batch_counts: dict[str, int] = {}
+        segment_actions = source.segment_actions and weights.get("action_segmentation", 0) > 0
         for index, window in enumerate(windows):
             predictions, memory = forward_window(
                 model,
@@ -108,9 +121,22 @@ def train_epoch(
                 previous_cutoff=previous_cutoff,
                 forecast_context=forecast_context,
                 use_memory=source.use_memory,
+                segment_actions=segment_actions,
             )
             previous_cutoff = window["cutoff_sec"] if pair else None
             forecast_context = predictions.get("forecast_context") if shared_context else None
+            if segment_actions:
+                logits = predictions["action_segmentation_logits"]
+                labels = segmentation_targets(window, model.segmentation_labels).to(logits.device)
+                valid = (labels >= 0) & (labels < logits.shape[-1])
+                if "new_observation_frames" in predictions:
+                    valid &= predictions["new_observation_frames"]
+                count = int(valid.sum())
+                if count:
+                    name = "action_segmentation"
+                    value = F.cross_entropy(logits[valid].float(), labels[valid], reduction="sum")
+                    batch_sums[name] = batch_sums.get(name, 0.0) + value
+                    batch_counts[name] = batch_counts.get(name, 0) + count
             events = (
                 source.targets(window)
                 if (source.targets is not None and index == len(windows) - 1)
@@ -124,7 +150,15 @@ def train_epoch(
                 future_config=anticipation_config,
                 earlier=earlier if memory_config is not None else None,
                 verb_indices=source.targets.valid_indices if source.targets is not None else None,
+                forecast_slots_valid=(
+                    forecast_slot_valid(window, predictions, frame_history, training=True)
+                    if events is not None
+                    and any(event and event.target_instance_id is not None for event in events)
+                    else None
+                ),
             )
+            if source.targets is not None and index < len(windows) - 1:
+                remember_frame_ids(window, predictions, frame_history)
             earlier = loss
             if "coarse_depth" in predictions:
                 for name, (value, count) in geometry_losses(
@@ -170,6 +204,8 @@ def train_epoch(
 
     if not steps:
         raise ValueError("The training epoch has no batch with valid supervision.")
+    if weights.get("action_segmentation", 0) > 0 and "action_segmentation" not in counts:
+        raise ValueError("The training epoch has no labeled frames for action segmentation.")
     losses = {name: value / max(1, counts[name]) for name, value in sums.items()}
     losses["total"] = sum(weights[name] * value for name, value in losses.items())
     return EpochResult(losses, steps, skipped, source_steps, counts, source_loss_counts)

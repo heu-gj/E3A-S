@@ -3,11 +3,12 @@ from typing import Literal
 from torch.utils.data import DataLoader, Dataset
 
 from ..config import RunConfig
+from .action_segmentation import hoi4d_segmentation_manifest, segmentation_supervised
 from .collate import collate_window_pairs, collate_windows
 from .datasets import HOI4DDataset
 from .datasets.egoexo import EgoExoRelationsDataset
 from .datasets.visor import VISORDataset
-from .windows import PairedWindows
+from .windows import EpisodeBatchSampler, PairedWindows
 
 
 def uses_memory(config: RunConfig) -> bool:
@@ -24,12 +25,18 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
         raise ValueError("Set config.data.root to the dataset directory.")
     if split not in {"train", "val", "test"}:
         raise ValueError(f"Unknown data split: {split!r}")
-    sequence_ids = data.sequences.get(split, [])
+    manifest = hoi4d_segmentation_manifest(data)
+    splits = (
+        data.sequences
+        if manifest is None
+        else {name: list(recordings) for name, recordings in manifest.splits.items()}
+    )
+    sequence_ids = splits.get(split, [])
     if len(sequence_ids) != len(set(sequence_ids)):
         raise ValueError(f"Duplicate sequence IDs in the {split} split.")
     if data.source == "hoi4d" and not sequence_ids:
         raise ValueError(f"Provide HOI4D sequence IDs in config.data.sequences[{split!r}].")
-    for other_split, other_ids in data.sequences.items():
+    for other_split, other_ids in splits.items():
         if split != other_split and (overlap := set(sequence_ids).intersection(other_ids)):
             raise ValueError(f"Splits {split!r} and {other_split!r} overlap: {sorted(overlap)}")
 
@@ -51,6 +58,16 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
         raise ValueError(f"Unknown dataset source: {data.source!r}")
     if config.model.geometry.use_registered_depth and not data.include_depth:
         raise ValueError("Registered geometry supervision requires HOI4D depth input.")
+    segment_actions = segmentation_supervised(config)
+    if (
+        segment_actions
+        and manifest is not None
+        and (
+            config.model.segmentation_labels
+            and tuple(config.model.segmentation_labels) != manifest.labels
+        )
+    ):
+        raise ValueError("The action segmentation class order differs from the manifest.")
     return HOI4DDataset(
         data.root,
         sequence_ids,
@@ -60,6 +77,9 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
         image_size=data.image_size,
         include_depth=data.include_depth,
         exhaustive_motion_masks=data.exhaustive_motion_masks,
+        segment_actions=segment_actions,
+        segmentation_recordings=manifest.splits[split] if manifest is not None else None,
+        segmentation_official=bool(manifest is not None and manifest.official),
     )
 
 
@@ -76,17 +96,23 @@ def build_dataloader(
         ):
             raise ValueError("Window alignment needs shared sampled frames. Reduce window_stride.")
     dataset = build_dataset(config, split)
-    return DataLoader(
-        PairedWindows(
+    batch_size = config.loader.batch_size
+    shuffle = split == "train"
+    batching = {"batch_size": batch_size, "shuffle": shuffle}
+    if paired:
+        include_short = segmentation_supervised(config)
+        dataset = PairedWindows(
             dataset,
             shared_context=config.data.paired_windows,
             length=config.data.episode_windows,
+            include_short=include_short,
         )
-        if paired
-        else dataset,
-        batch_size=config.loader.batch_size,
-        shuffle=split == "train",
+        if include_short:
+            batching = {"batch_sampler": EpisodeBatchSampler(dataset, batch_size, shuffle=shuffle)}
+    return DataLoader(
+        dataset,
         num_workers=config.loader.num_workers,
         pin_memory=config.loader.pin_memory,
         collate_fn=collate_window_pairs if paired else collate_windows,
+        **batching,
     )

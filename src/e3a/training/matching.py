@@ -16,12 +16,15 @@ def match_entities(
     reserved: tuple[Tensor, Tensor] | None = None,
     *,
     frame_local: bool = False,
+    slot_valid: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Assign each labeled track to one slot for the entire observation window."""
     logits = prediction["mask_logits"].float()
     num_slots = logits.shape[1]
     num_tracks = targets.visible.shape[1]
     cost = logits.new_zeros((num_slots, num_tracks))
+    observations = torch.zeros_like(cost) if slot_valid is not None else None
+    eligible = torch.zeros_like(cost, dtype=torch.bool) if slot_valid is not None else None
     frame_slots, frame_tracks = [], []
 
     for frame, visible in enumerate(targets.visible):
@@ -57,23 +60,45 @@ def match_entities(
             frame_slots.append(torch.as_tensor(slots, device=logits.device))
             frame_tracks.append(torch.where(visible)[0][tracks])
         else:
+            if slot_valid is not None:
+                usable = slot_valid[frame, :, None]
+                frame_cost = frame_cost.masked_fill(~usable, 0)
+                observations[:, visible] += usable
+                overlaps = (frame_logits > 0).float() @ masks.T > 0
+                eligible[:, visible] |= usable & overlaps
             cost[:, visible] += frame_cost
 
     if frame_local and frame_slots:
         return torch.cat(frame_slots), torch.cat(frame_tracks)
 
-    cost = cost / targets.visible.sum(dim=0).clamp_min(1)
+    counts = targets.visible.sum(dim=0) if observations is None else observations
+    cost = cost / counts.clamp_min(1)
     free = torch.ones(num_slots, dtype=torch.bool, device=logits.device)
     new = torch.ones(num_tracks, dtype=torch.bool, device=logits.device)
     fixed_slots = fixed_tracks = torch.empty(0, dtype=torch.long, device=logits.device)
     if reserved is not None:
         previous_ids, previous_slots = reserved
-        free[previous_slots] = False
-        old, fixed_tracks = torch.where(previous_ids[:, None] == targets.instance_ids[None])
+        same_track = previous_ids[:, None] == targets.instance_ids[None]
+        fixed = same_track if eligible is None else same_track & eligible[previous_slots]
+        free[previous_slots[fixed.any(dim=1) | ~same_track.any(dim=1)]] = False
+        old, fixed_tracks = torch.where(fixed)
         fixed_slots = previous_slots[old]
         new[fixed_tracks] = False
     free_slots, new_tracks = torch.where(free)[0], torch.where(new)[0]
-    slots, tracks = linear_sum_assignment(cost[free_slots[:, None], new_tracks].cpu().numpy())
+    cost = cost[free_slots[:, None], new_tracks]
+    if not cost.numel():
+        return fixed_slots, fixed_tracks
+    if eligible is not None:
+        eligible = eligible[free_slots[:, None], new_tracks]
+        # Maximize the number of eligible matches before comparing their costs.
+        penalty = (cost.abs().amax() + 1) * (2 * min(cost.shape) + 1)
+        cost = cost.masked_fill(~eligible, penalty)
+    slots, tracks = linear_sum_assignment(cost.cpu().numpy())
+    slots = torch.as_tensor(slots, device=logits.device)
+    tracks = torch.as_tensor(tracks, device=logits.device)
+    if eligible is not None:
+        accepted = eligible[slots, tracks]
+        slots, tracks = slots[accepted], tracks[accepted]
     return torch.cat((fixed_slots, free_slots[slots])), torch.cat(
         (fixed_tracks, new_tracks[tracks])
     )

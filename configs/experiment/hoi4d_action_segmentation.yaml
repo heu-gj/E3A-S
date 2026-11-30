@@ -1,0 +1,10 @@
+# @package _global_
+device: cuda
+data:
+  root: ${oc.env:HOI4D_ROOT,/shares2/gaojia/datasets/M3T/HOI4D}
+  segmentation_manifest: ${oc.env:HOI4D_ACTION_SEGMENTATION_MANIFEST,null}
+  image_size: [432, 768]
+  window_stride: 4
+segmentation:
+  enabled: true
+output_dir: outputs/hoi4d_action_segmentation

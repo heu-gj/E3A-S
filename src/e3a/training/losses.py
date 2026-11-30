@@ -73,6 +73,7 @@ def compute_entity_loss(
     future_config: AnticipationConfig | None = None,
     earlier: EntityLoss | None = None,
     verb_indices: tuple[int, ...] | None = None,
+    forecast_slots_valid: Tensor | None = None,
 ) -> EntityLoss:
     visibility_logits = predictions["visibility_logits"].float()
     zero = visibility_logits.sum() * 0
@@ -140,9 +141,16 @@ def compute_entity_loss(
             known_ids = torch.cat((old_ids, matched_ids[additional]))
             known_slots = torch.cat((old_slots, slots[additional]))
         reservations.append((known_ids, known_slots))
-        reservation_ids.append(
+        episode_ids = (
             predictions["entity_ids"][index, known_slots] if "entity_ids" in predictions else None
         )
+        if verified_now and episode_ids is not None and "entity_frame_ids" in predictions:
+            identities = predictions["entity_frame_ids"][index]
+            belongs_to_end = identities[:, slots] == predictions["entity_ids"][index, slots]
+            has_current_match = (belongs_to_end & targets.visible[:, tracks]).any(dim=0)
+            expired_matches = torch.isin(known_ids, matched_ids[~has_current_match])
+            episode_ids = episode_ids.masked_fill(expired_matches, -1)
+        reservation_ids.append(episode_ids)
         if "identity_patch_features" in predictions:
             assignment, views = identity_observations(
                 {
@@ -167,22 +175,51 @@ def compute_entity_loss(
 
         event = future_events[index] if future_events is not None else None
         if event is not None:
+            forecast_ids, forecast_slots = known_ids, known_slots
+            if event.target_instance_id is not None:
+                # Only overlapping windows need an unfiltered copy for forecasting.
+                forecast_targets = (
+                    build_entity_targets(annotations, index, visibility.device)
+                    if new_frames is not None
+                    else targets
+                )
+                forecast_slots, forecast_tracks = match_entities(
+                    clip,
+                    forecast_targets,
+                    weights,
+                    reserved=reserved,
+                    slot_valid=forecast_slots_valid[index]
+                    if forecast_slots_valid is not None
+                    else torch.ones_like(visibility, dtype=torch.bool),
+                )
+                forecast_ids = forecast_targets.instance_ids[forecast_tracks]
+                if reserved is not None:
+                    old_ids, old_slots = reserved
+                    absent = ~torch.isin(old_ids, forecast_targets.instance_ids)
+                    forecast_ids = torch.cat((forecast_ids, old_ids[absent]))
+                    forecast_slots = torch.cat((forecast_slots, old_slots[absent]))
             future = _forecast_losses(
                 event,
                 event_logits[index],
                 joint[index],
                 onset[index],
-                known_ids,
-                known_slots,
+                forecast_ids,
+                forecast_slots,
             )
             if event.noun_index is not None:
-                noun_logits = predictions["future_noun_logits"][index].float().log_softmax(dim=-1)
-                target_logits = (
+                noun_log_probs = (
+                    predictions["future_noun_logits"][index]
+                    .float()
+                    .log_softmax(dim=-1)[:, event.noun_index]
+                )
+                target_log_probs = (
                     predictions["future_target_logits"][index].float().log_softmax(dim=-1)
                 )
-                future["future_noun"] = -(
-                    noun_logits[:, event.noun_index] + target_logits
-                ).logsumexp(0)
+                future["future_noun"] = -(noun_log_probs + target_log_probs).logsumexp(0)
+                if event.verb_index is not None:
+                    future["future_action"] = -(
+                        joint[index, :, event.verb_index] + noun_log_probs
+                    ).logsumexp(0)
             for name, value in future.items():
                 future_sums[name] = future_sums.get(name, zero) + value
                 future_counts[name] = future_counts.get(name, 0) + 1

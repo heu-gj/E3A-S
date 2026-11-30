@@ -1,6 +1,6 @@
 import json
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
@@ -10,11 +10,11 @@ from torch.utils.data import DataLoader
 
 from ..config import EvaluationConfig
 from ..data.anticipation import AnticipationTargets
-from ..data.contact import contact_rows
 from ..data.entity_targets import build_entity_targets
-from ..models.episode import forward_window
-from .anticipation import AnticipationMetrics, decode_forecasts, match_track_slots
-from .metrics import EntityMetrics
+from ..models.episode import forecast_slot_valid, forward_window, remember_frame_ids
+from .action_segmentation import ActionSegmentationEvaluator
+from .anticipation import AnticipationMetrics, decode_forecasts
+from .metrics import ContactMetrics, CrossViewMetrics, EntityMetrics, match_track_slots
 from .predictions import prediction_records, prediction_writer
 
 
@@ -22,6 +22,8 @@ from .predictions import prediction_records, prediction_writer
 class EvaluationResult:
     metrics: dict[str, int | float | None]
     predictions_path: Path | None
+    segmentation_predictions_path: Path | None = None
+    segmentation_submission_path: Path | None = None
 
 
 def _detected_masks(outputs, config):
@@ -35,7 +37,7 @@ def _detected_masks(outputs, config):
 
 def _carry_bindings(anchored, current, first, outputs, index):
     """Retain an unobserved binding only when a live predicted ID still owns it."""
-    if "entity_ids" not in first or "entity_ids" not in outputs:
+    if not anchored or "entity_ids" not in first or "entity_ids" not in outputs:
         return dict(current)
     old_ids = first["entity_ids"][index].tolist()
     ids = outputs["entity_ids"][index].tolist()
@@ -44,14 +46,16 @@ def _carry_bindings(anchored, current, first, outputs, index):
     result = dict(current)
     lost = outputs.get("entity_lost")
     observed = outputs.get("entity_observed")
+    lost_slots = lost[index].tolist() if lost is not None else None
+    observed_slots = observed[index].any(dim=0).tolist() if observed is not None else None
     for track, old_slot in anchored.items():
         slot = slots_by_id.get(old_ids[old_slot])
         if (
             track not in result
             and slot is not None
             and slot not in occupied
-            and (lost is None or not lost[index, slot])
-            and (observed is None or not observed[index, :, slot].any())
+            and (lost_slots is None or not lost_slots[slot])
+            and (observed_slots is None or not observed_slots[slot])
         ):
             result[track] = slot
     return result
@@ -61,6 +65,7 @@ def _window_bindings(window, outputs, config, device, previous, old_outputs):
     _, detected, masks = _detected_masks(outputs, config)
     masks &= detected[..., None, None]
     novel = outputs.get("new_observation_frames")
+    current_generation = forecast_slot_valid(window, outputs, [])
     verified = window["annotations"].get("track_ids_verified")
     bindings = []
     for index, prediction in enumerate(masks):
@@ -74,7 +79,12 @@ def _window_bindings(window, outputs, config, device, previous, old_outputs):
             frame_valid=novel[index] if novel is not None else None,
         )
         visible = set(tracks.instance_ids.tolist())
-        mapping = match_track_slots(prediction, tracks, config.iou_threshold)
+        mapping = match_track_slots(
+            prediction,
+            tracks,
+            config.iou_threshold,
+            slot_valid=current_generation[index] if current_generation is not None else None,
+        )
         seen = visible
         if previous is not None:
             earlier_seen, earlier_mapping = previous[index]
@@ -100,18 +110,32 @@ def evaluate(
     *,
     anticipation_targets: AnticipationTargets | None = None,
     use_memory: bool | None = None,
+    segment_actions: bool = False,
 ) -> EvaluationResult:
     model.eval()
     stats = EntityMetrics()
     future_stats = AnticipationMetrics()
+    contacts = ContactMetrics()
+    cross_view = CrossViewMetrics()
+    segmentation = None
+    segmentation_path = submission_path = None
+    if segment_actions:
+        dataset = getattr(loader.dataset, "dataset", loader.dataset)
+        segmentation = ActionSegmentationEvaluator(
+            model.segmentation_labels, dataset.segmentation_sequences
+        )
+        if config.max_batches is not None and config.max_batches < len(loader):
+            raise ValueError("Action segmentation evaluation requires complete recordings.")
+        if predictions_path is not None:
+            segmentation_path = predictions_path.with_name("action_segmentation_predictions.jsonl")
+            if dataset.segmentation_official:
+                submission_path = predictions_path.with_name("pred.npy")
     windows = 0
     continuations = continuation_hits = 0
     paired_episodes = anchored_continuations = 0
     saturated = 0
     coarse_aligned = fine_aligned = measured_centers = 0
     alignment_attempts = 0
-    contact_labels = contact_matched = contact_hits = 0
-    cross_view_targets = cross_view_detected = cross_view_hits = cross_view_windows = 0
     writer = prediction_writer(predictions_path) if predictions_path else nullcontext()
     shared_context = getattr(getattr(loader, "dataset", None), "shared_context", False)
     mean_cutoff_lag = 0.0
@@ -119,6 +143,9 @@ def evaluate(
         for batch in islice(loader, config.max_batches):
             bindings = None
             episode_starts = None
+            frame_history = []
+            if isinstance(batch, (tuple, list)) and len(batch) == 1:
+                batch = batch[0]
             if isinstance(batch, (tuple, list)):
                 *prefix, batch = batch
                 earlier = prefix[-1]
@@ -127,6 +154,11 @@ def evaluate(
                 memory = previous_cutoff = context = None
                 first = None
                 verified = batch["annotations"].get("track_ids_verified")
+                first_episode = (
+                    batch["segmentation_window_index"] == len(prefix)
+                    if segmentation is not None
+                    else None
+                )
                 for window in prefix:
                     old_outputs = first
                     first, memory = forward_window(
@@ -137,9 +169,14 @@ def evaluate(
                         previous_cutoff=previous_cutoff,
                         forecast_context=context,
                         use_memory=use_memory,
+                        segment_actions=segment_actions,
                     )
                     previous_cutoff = window["cutoff_sec"]
                     context = first.get("forecast_context") if shared_context else None
+                    if segmentation is not None and first_episode.any():
+                        segmentation.update(window, first, first_episode)
+                    if anticipation_targets is not None:
+                        remember_frame_ids(window, first, frame_history)
                     if verified is not None and verified.any():
                         bindings = _window_bindings(
                             window, first, config, device, bindings, old_outputs
@@ -152,9 +189,14 @@ def evaluate(
                     previous_cutoff=earlier["cutoff_sec"],
                     forecast_context=context,
                     use_memory=use_memory,
+                    segment_actions=segment_actions,
                 )
             else:
-                outputs, _ = forward_window(model, batch, device, use_memory=use_memory)
+                outputs, _ = forward_window(
+                    model, batch, device, use_memory=use_memory, segment_actions=segment_actions
+                )
+            if segmentation is not None:
+                segmentation.update(batch, outputs)
             scores, detected, masks = _detected_masks(outputs, config)
             new_frames = outputs.get("new_observation_frames")
             if "entity_observed" in outputs:
@@ -180,7 +222,17 @@ def evaluate(
                 if anticipation_targets is not None
                 else None
             )
+            verified = batch["annotations"].get("track_ids_verified")
             events = anticipation_targets(batch) if anticipation_targets is not None else None
+            current_generation = (
+                forecast_slot_valid(batch, outputs, []) if bindings is not None else None
+            )
+            grounded = events is not None and any(
+                event is not None and event.target_instance_id is not None for event in events
+            )
+            forecast_support = (
+                forecast_slot_valid(batch, outputs, frame_history) if grounded else None
+            )
             if "protocol_cutoff_sec" in batch:
                 mean_cutoff_lag += (batch["protocol_cutoff_sec"] - batch["cutoff_sec"]).sum().item()
             for index in range(scores.shape[0]):
@@ -195,60 +247,33 @@ def evaluate(
                     masks[index], boxes[index], detected[index], targets, config.iou_threshold
                 )
                 if "view_indices" in batch:
-                    cross_view_windows += 1
-                    view_indices = batch["view_indices"][index].to(device)
-                    detections = masks[index] & detected[index, :, :, None, None]
-                    views = [
-                        replace(targets, visible=targets.visible & (view_indices == view)[:, None])
-                        for view in range(2)
-                    ]
-                    mappings = [
-                        match_track_slots(detections, view, config.iou_threshold) for view in views
-                    ]
-                    shared = set(
-                        targets.instance_ids[
-                            views[0].visible.any(0) & views[1].visible.any(0)
-                        ].tolist()
-                    )
-                    cross_view_targets += len(shared)
-                    both_detected = shared.intersection(*mappings)
-                    cross_view_detected += len(both_detected)
-                    cross_view_hits += sum(
-                        mappings[0][track] == mappings[1][track] for track in both_detected
+                    cross_view.update(
+                        masks[index] & detected[index, :, :, None, None],
+                        targets,
+                        batch["view_indices"][index].to(device),
+                        config.iou_threshold,
                     )
                 if "contact_logits" in outputs and "contacts" in batch["annotations"]:
-                    contacts = batch["annotations"]["contacts"][index]
-                    frame_slots = [{} for _ in contacts]
-                    for frame, pairs in enumerate(contacts):
-                        if not pairs or not targets.available[frame]:
-                            continue
-                        contact_labels += len(pairs)
-                        frame_targets = replace(
-                            targets,
-                            masks=targets.masks[frame : frame + 1],
-                            visible=targets.visible[frame : frame + 1],
-                            pixel_valid=targets.pixel_valid[frame : frame + 1],
-                        )
-                        detected_masks = masks[index, frame] & detected[index, frame, :, None, None]
-                        frame_slots[frame] = match_track_slots(
-                            detected_masks[None], frame_targets, config.iou_threshold
-                        )
-                    contact_predictions = outputs["contact_logits"][index].argmax(dim=-1)
-                    for frame, actor, destination in contact_rows(
-                        contacts, frame_slots, masks.shape[2]
-                    ):
-                        contact_matched += 1
-                        contact_hits += int(contact_predictions[frame, actor] == destination)
+                    contacts.update(
+                        outputs["contact_logits"][index],
+                        batch["annotations"]["contacts"][index],
+                        masks[index],
+                        detected[index],
+                        targets,
+                        config.iou_threshold,
+                    )
                 forecast = forecasts[index] if forecasts is not None else None
                 track_slots = None
                 known_tracks = None
-                verified = batch["annotations"].get("track_ids_verified")
                 if bindings is not None and verified is not None and verified[index]:
                     earlier_ids, anchored = bindings[index]
                     current = match_track_slots(
                         masks[index] & detected[index, :, :, None, None],
                         targets,
                         config.iou_threshold,
+                        slot_valid=(
+                            current_generation[index] if current_generation is not None else None
+                        ),
                     )
                     target_ids = set(targets.instance_ids.tolist())
                     known_tracks = target_ids.union(earlier_ids)
@@ -280,12 +305,44 @@ def evaluate(
                         index,
                     )
                 if events is not None and events[index] is not None:
+                    event = events[index]
+                    forecast_targets = targets
+                    forecast_masks = masks[index]
+                    if event.target_instance_id is not None and (
+                        new_frames is not None or forecast_support is not None
+                    ):
+                        if new_frames is not None:
+                            forecast_targets = build_entity_targets(
+                                batch["annotations"], index, device
+                            )
+                        visible = scores[index] >= config.visibility_threshold
+                        forecast_masks = forecast_masks & visible[..., None, None]
+                        matched = match_track_slots(
+                            forecast_masks,
+                            forecast_targets,
+                            config.iou_threshold,
+                            slot_valid=(
+                                forecast_support[index] if forecast_support is not None else None
+                            ),
+                        )
+                        if known_tracks is not None:
+                            final_tracks = set(forecast_targets.instance_ids.tolist())
+                            known_tracks |= final_tracks
+                            occupied = set(matched.values())
+                            matched = {
+                                track: slot
+                                for track, slot in (track_slots or {}).items()
+                                if track not in final_tracks and slot not in occupied
+                            } | matched
+                        track_slots = matched
+                    elif event.target_instance_id is not None and track_slots is None:
+                        forecast_masks = forecast_masks & detected[index, :, :, None, None]
                     future_stats.update(
                         forecast,
-                        events[index],
+                        event,
                         model.action_labels,
-                        masks[index] & detected[index, :, :, None, None],
-                        targets,
+                        forecast_masks,
+                        forecast_targets,
                         config.iou_threshold,
                         track_slots,
                         known_tracks,
@@ -306,26 +363,16 @@ def evaluate(
                         else False,
                     ):
                         handle.write(json.dumps(record, allow_nan=False) + "\n")
+        segmentation_metrics = (
+            segmentation.finish(segmentation_path, submission_path)
+            if segmentation is not None
+            else {}
+        )
 
-    metrics = {"windows": windows, **stats.compute()}
-    if cross_view_windows:
-        metrics.update(
-            cross_view_windows=cross_view_windows,
-            cross_view_targets=cross_view_targets,
-            cross_view_detected=cross_view_detected,
-            cross_view_identity_recall=cross_view_hits / cross_view_targets
-            if cross_view_targets
-            else None,
-            cross_view_association_accuracy=cross_view_hits / cross_view_detected
-            if cross_view_detected
-            else None,
-        )
+    metrics = {"windows": windows, **stats.compute(), **segmentation_metrics}
+    metrics.update(cross_view.compute())
     if getattr(getattr(model, "config", None), "predict_contact", False):
-        metrics.update(
-            contact_labels=contact_labels,
-            contact_matched=contact_matched,
-            contact_recall=contact_hits / contact_labels if contact_labels else None,
-        )
+        metrics.update(contacts.compute())
     if anticipation_targets is not None:
         metrics.update(future_stats.compute())
         if anticipation_targets.sparse_epic:
@@ -356,4 +403,4 @@ def evaluate(
                 if alignment_attempts
                 else None,
             )
-    return EvaluationResult(metrics, predictions_path)
+    return EvaluationResult(metrics, predictions_path, segmentation_path, submission_path)

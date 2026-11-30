@@ -2,12 +2,12 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 import torch
-from scipy.optimize import linear_sum_assignment
 from torch import Tensor
 
 from ..data.anticipation import FutureEvent
 from ..data.entity_targets import EntityTargets
 from ..models.heads.anticipation import future_log_joint
+from .metrics import match_track_slots
 
 
 @dataclass(frozen=True)
@@ -95,28 +95,6 @@ def decode_forecasts(
     ]
 
 
-def match_track_slots(masks: Tensor, targets: EntityTargets, threshold: float) -> dict[int, int]:
-    ious = masks.new_zeros((masks.shape[1], targets.visible.shape[1]), dtype=torch.float32)
-    for frame, visible in enumerate(targets.visible):
-        if not visible.any():
-            continue
-        valid = targets.pixel_valid[frame]
-        pred = masks[frame, :, valid].float()
-        truth = targets.masks[frame, visible][:, valid].float()
-        intersection = pred @ truth.T
-        union = pred.sum(dim=1, keepdim=True) + truth.sum(dim=1) - intersection
-        ious[:, visible] += intersection / union.clamp_min(1)
-    ious /= targets.visible.sum(dim=0).clamp_min(1)
-    eligible = (ious >= threshold) & targets.visible.any(dim=0)
-    cost = -eligible.float() * (1 + min(ious.shape)) - ious
-    rows, cols = linear_sum_assignment(cost.cpu().numpy())
-    return {
-        int(targets.instance_ids[col]): int(row)
-        for row, col in zip(rows, cols, strict=True)
-        if eligible[row, col]
-    }
-
-
 @dataclass
 class AnticipationMetrics:
     events: int = 0
@@ -139,6 +117,9 @@ class AnticipationMetrics:
     verified_multi_candidate: int = 0
     verified_multi_candidate_hits: int = 0
     verified_multi_candidate_joint_hits: int = 0
+    verified_multi_candidate_matched: int = 0
+    verified_multi_candidate_unlocalized: int = 0
+    verified_visibility: dict[str, Counter] = field(default_factory=dict)
 
     def update(
         self,
@@ -198,14 +179,28 @@ class AnticipationMetrics:
             target_hit = expected_slot is not None and forecast.target_slot == expected_slot
             self.target_hits += target_hit
             if verified:
-                self.verified_multi_candidate += 1
-                self.verified_multi_candidate_hits += target_hit
-                self.verified_multi_candidate_joint_hits += (
+                joint_hit = (
                     predicts_event
                     and target_hit
                     and label is not None
                     and forecast.grounded_verb == label
                 )
+                self.verified_multi_candidate += 1
+                self.verified_multi_candidate_hits += target_hit
+                self.verified_multi_candidate_matched += expected_slot is not None
+                self.verified_multi_candidate_unlocalized += forecast.target_slot is None
+                self.verified_multi_candidate_joint_hits += joint_hit
+                if targets.available[-1]:
+                    name = (
+                        "visible_at_cutoff" if targets.visible[-1, tracks].any() else "earlier_only"
+                    )
+                    self.verified_visibility.setdefault(name, Counter()).update(
+                        count=1,
+                        target_accuracy=target_hit,
+                        joint_accuracy=joint_hit,
+                        match_coverage=expected_slot is not None,
+                        unlocalized_rate=forecast.target_slot is None,
+                    )
             if label is not None:
                 self.grounded += 1
                 self.grounded_hits += (
@@ -214,7 +209,7 @@ class AnticipationMetrics:
 
     def compute(self) -> dict[str, int | float | None]:
         all_verbs = self.verbs + self.unseen_verbs
-        return {
+        metrics = {
             "future_event_count": self.events,
             "future_event_accuracy": self.event_hits / self.events if self.events else None,
             "future_verb_count": self.verbs,
@@ -236,6 +231,16 @@ class AnticipationMetrics:
             "future_joint_count": self.grounded,
             "future_joint_accuracy": self.grounded_hits / self.grounded if self.grounded else None,
             "verified_multi_candidate_count": self.verified_multi_candidate,
+            "verified_multi_candidate_match_coverage": (
+                self.verified_multi_candidate_matched / self.verified_multi_candidate
+                if self.verified_multi_candidate
+                else None
+            ),
+            "verified_multi_candidate_unlocalized_rate": (
+                self.verified_multi_candidate_unlocalized / self.verified_multi_candidate
+                if self.verified_multi_candidate
+                else None
+            ),
             "verified_multi_candidate_target_accuracy": (
                 self.verified_multi_candidate_hits / self.verified_multi_candidate
                 if self.verified_multi_candidate
@@ -247,6 +252,19 @@ class AnticipationMetrics:
                 else None
             ),
         }
+        for name in ("visible_at_cutoff", "earlier_only"):
+            counts = self.verified_visibility.get(name, Counter())
+            total = counts["count"]
+            prefix = f"verified_multi_candidate_{name}"
+            metrics[f"{prefix}_count"] = total
+            for metric in (
+                "target_accuracy",
+                "joint_accuracy",
+                "match_coverage",
+                "unlocalized_rate",
+            ):
+                metrics[f"{prefix}_{metric}"] = counts[metric] / total if total else None
+        return metrics
 
 
 def _macro_recall(examples: Counter, hits: Counter) -> float | None:

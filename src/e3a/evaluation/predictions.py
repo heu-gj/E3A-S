@@ -9,6 +9,21 @@ from torch import Tensor
 from ..artifacts import atomic_output
 from .anticipation import Forecast
 
+_ENTITY_METADATA = (
+    "entity_ids",
+    "entity_frame_ids",
+    "new_observation_frames",
+    "entity_center_valid",
+    "entity_centers_3d",
+    "entity_centers_3d_reference",
+    "geometry_reference_start_sec",
+    "coarse_alignment_valid",
+    "fine_alignment_valid",
+    "entity_displacement_valid",
+    "entity_displacement_3d",
+    "entity_velocity_3d",
+)
+
 
 def _encode_mask(mask: Tensor) -> dict:
     pixels = mask.numpy().ravel(order="F")
@@ -31,10 +46,16 @@ def prediction_records(
     episode_start_sec: float | None,
     sparse_epic: bool = False,
 ):
-    ids = outputs.get("entity_ids")
-    new_frames = outputs.get("new_observation_frames")
-    for frame, slots in enumerate(detected.cpu()):
-        if new_frames is not None and not new_frames[index, frame]:
+    metadata = {name: outputs[name][index].cpu() for name in _ENTITY_METADATA if name in outputs}
+    ids = metadata.get("entity_ids")
+    frame_ids = metadata.get("entity_frame_ids")
+    new_frames = metadata.get("new_observation_frames")
+    contacts = outputs.get("contact_logits")
+    destinations = contacts[index].argmax(dim=-1).cpu() if contacts is not None else None
+    detected, boxes, scores = detected.cpu(), boxes.cpu(), scores.cpu()
+    window_cutoff = batch["cutoff_sec"][index].item()
+    for frame, slots in enumerate(detected):
+        if new_frames is not None and not new_frames[frame]:
             continue
         keep = torch.where(slots)[0]
         frame_masks = masks[frame, keep].cpu()
@@ -52,7 +73,7 @@ def prediction_records(
             "sequence_id": batch["sequence_id"][index],
             "frame_index": batch["frame_indices"][index, frame].item(),
             "timestamp_sec": batch["frame_timestamps_sec"][index, frame].item(),
-            "window_cutoff_sec": batch["cutoff_sec"][index].item(),
+            "window_cutoff_sec": window_cutoff,
             "entities": entities,
         }
         if "sample_id" in batch:
@@ -79,53 +100,53 @@ def prediction_records(
             if ids is not None and not sparse_epic:
                 slot = forecast.target_slot
                 record["forecast"]["target_entity_id"] = (
-                    ids[index, slot].item() if slot is not None else None
+                    ids[slot].item() if slot is not None else None
                 )
         if ids is not None:
             record["episode_start_sec"] = episode_start_sec
+            observed_ids = frame_ids[frame] if frame_ids is not None else ids
             for entity in entities:
-                entity["entity_id"] = ids[index, entity["slot"]].item()
-        if "contact_logits" in outputs:
-            destinations = outputs["contact_logits"][index, frame, keep].argmax(dim=-1).tolist()
-            for entity, destination in zip(entities, destinations, strict=True):
+                entity["entity_id"] = observed_ids[entity["slot"]].item()
+        if destinations is not None:
+            for entity, destination in zip(
+                entities, destinations[frame, keep].tolist(), strict=True
+            ):
                 entity["contact"] = (
                     {"target_slot": destination}
                     if destination < len(slots)
                     else {"state": ("no_contact", "unlocalized")[destination - len(slots)]}
                 )
-        if "entity_center_valid" in outputs:
+        if "entity_center_valid" in metadata:
             for entity in entities:
                 slot = entity["slot"]
-                if outputs["entity_center_valid"][index, frame, slot]:
-                    entity["center_3d_window"] = outputs["entity_centers_3d"][
-                        index, frame, slot
-                    ].tolist()
-                    if "entity_centers_3d_reference" in outputs:
-                        entity["center_3d_reference"] = outputs["entity_centers_3d_reference"][
-                            index, frame, slot
+                if metadata["entity_center_valid"][frame, slot]:
+                    entity["center_3d_window"] = metadata["entity_centers_3d"][frame, slot].tolist()
+                    if "entity_centers_3d_reference" in metadata:
+                        entity["center_3d_reference"] = metadata["entity_centers_3d_reference"][
+                            frame, slot
                         ].tolist()
-            if "geometry_reference_start_sec" in outputs:
-                record["geometry_reference_start_sec"] = outputs["geometry_reference_start_sec"][
-                    index
+            if "geometry_reference_start_sec" in metadata:
+                record["geometry_reference_start_sec"] = metadata[
+                    "geometry_reference_start_sec"
                 ].item()
-            if frame == len(detected) - 1 and "fine_alignment_valid" in outputs:
+            if frame == len(detected) - 1 and "fine_alignment_valid" in metadata:
                 record["geometry_alignment"] = {
-                    "coarse_valid": outputs["coarse_alignment_valid"][index].item(),
-                    "fine_valid": outputs["fine_alignment_valid"][index].item(),
+                    "coarse_valid": metadata["coarse_alignment_valid"].item(),
+                    "fine_valid": metadata["fine_alignment_valid"].item(),
                     "displacements": [
                         {
                             "slot": slot,
-                            "entity_id": ids[index, slot].item(),
-                            "displacement_3d_previous_window": outputs["entity_displacement_3d"][
-                                index, slot
+                            "entity_id": ids[slot].item(),
+                            "displacement_3d_previous_window": metadata["entity_displacement_3d"][
+                                slot
                             ].tolist(),
-                            "velocity_3d_previous_window": outputs["entity_velocity_3d"][
-                                index, slot
+                            "velocity_3d_previous_window": metadata["entity_velocity_3d"][
+                                slot
                             ].tolist(),
                         }
-                        for slot in torch.where(outputs["entity_displacement_valid"][index])[
-                            0
-                        ].tolist()
+                        for slot in metadata["entity_displacement_valid"]
+                        .nonzero(as_tuple=True)[0]
+                        .tolist()
                     ],
                 }
         yield record

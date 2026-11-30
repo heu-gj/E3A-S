@@ -25,6 +25,7 @@ def checkpoint_model_config(config: ModelConfig, saved: dict) -> ModelConfig:
     architecture = replace(
         config,
         backbone_checkpoint=None,
+        segmentation_labels=[],
         memory=MemoryConfig(**saved.get("memory", {})),
         geometry=GeometryConfig(**saved.get("geometry", {})),
     )

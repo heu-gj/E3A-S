@@ -10,6 +10,7 @@ class TrainingSource:
     targets: AnticipationTargets | None
     use_memory: bool | None
     registered_depth: bool | None
+    segment_actions: bool = False
 
 
 class SourceBatches:

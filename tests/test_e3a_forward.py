@@ -1,4 +1,5 @@
 import io
+from dataclasses import replace
 
 import pytest
 import torch
@@ -19,7 +20,12 @@ class BackboneStub(nn.Module):
         self.scale = nn.Parameter(torch.ones(()))
 
     def forward(self, rgb, *, token_interaction, return_dense_features):
-        return {"depth": rgb.mean(dim=2, keepdim=True) * self.scale, "dense_features": rgb}, None
+        scene = rgb.mean(dim=(2, 3, 4))[:, :, None, None] * self.scale
+        return {
+            "depth": rgb.mean(dim=2, keepdim=True) * self.scale,
+            "dense_features": rgb,
+            "camera_and_register_tokens": scene.expand(-1, -1, 2, 2 * self.token_dim),
+        }, None
 
 
 def test_e3a_forwards_rgb_and_saves_the_backbone_state(monkeypatch):
@@ -37,6 +43,7 @@ def test_e3a_forwards_rgb_and_saves_the_backbone_state(monkeypatch):
     assert predictions["mask_logits"].shape == (1, 2, 3, 16, 16)
     assert predictions["boxes_cxcywh"].shape == (1, 2, 3, 4)
     assert predictions["visibility_logits"].shape == (1, 2, 3)
+    assert "action_segmentation_logits" not in predictions
     torch.testing.assert_close(predictions["depth"], torch.full((1, 2, 1, 16, 16), 2.0))
     with pytest.raises(ValueError, match="frame_timestamps_sec"):
         model(rgb, timestamps[:, :1])
@@ -51,6 +58,45 @@ def test_e3a_forwards_rgb_and_saves_the_backbone_state(monkeypatch):
     restored = E3A(config)
     restored.load_state_dict(torch.load(buffer, weights_only=True), strict=True)
     torch.testing.assert_close(restored(rgb, timestamps)[0]["depth"], predictions["depth"])
+
+
+def test_memory_ablation_uses_identical_shared_parameter_initialization(monkeypatch):
+    monkeypatch.setattr(model_module, "VGGTOmegaBackbone", BackboneStub)
+    base = ModelConfig(
+        num_entity_queries=3, entity_dim=8, entity_attention_heads=2, action_labels=["grasp"]
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        without_memory = E3A(base).state_dict()
+        torch.manual_seed(42)
+        with_memory = E3A(replace(base, memory=replace(base.memory, enabled=True))).state_dict()
+
+    for name, parameter in without_memory.items():
+        assert torch.equal(parameter, with_memory[name]), name
+
+
+def test_segmentation_head_trains_shared_entities_alongside_forecast(monkeypatch):
+    monkeypatch.setattr(model_module, "VGGTOmegaBackbone", BackboneStub)
+    config = ModelConfig(
+        num_entity_queries=3,
+        entity_dim=8,
+        entity_attention_heads=2,
+        action_labels=["grasp"],
+        segmentation_labels=["grasp", "rest"],
+    )
+    model = E3A(config)
+    rgb = torch.rand(1, 3, 3, 16, 16)
+    timestamps = torch.arange(3)[None].float()
+    predictions, _ = model(rgb, timestamps)
+    actions = predictions["action_segmentation_logits"]
+    assert actions.shape == (1, 3, 2)
+    assert "future_verb_logits" in predictions
+    actions[..., 0].sum().backward()
+    assert model.entity_queries.grad.abs().sum() > 0
+    assert model.relation_head.sender.weight.grad.abs().sum() > 0
+    disabled, _ = model(rgb, timestamps, segment_actions=False)
+    assert "action_segmentation_logits" not in disabled
+    assert "future_verb_logits" in disabled
 
 
 def test_entity_interaction_reads_in_both_modes_and_writes_only_scene_registers():

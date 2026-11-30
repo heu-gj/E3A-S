@@ -21,7 +21,7 @@ class FutureEvent:
     noun_label: str | None = None
 
 
-def training_action_labels(config: RunConfig) -> list[str]:
+def training_action_labels(config: RunConfig, *, include_all: bool = False) -> list[str]:
     if config.data.source == "epic_visor":
         return sorted(build_dataset(config, "train").action_labels)
     if config.data.source != "hoi4d":
@@ -32,7 +32,11 @@ def training_action_labels(config: RunConfig) -> list[str]:
     if (root / "extracted").is_dir():
         root /= "extracted"
     annotations = root / "annotations/HOI4D_annotations"
-    excluded = {label.strip().casefold() for label in config.anticipation.excluded_actions}
+    excluded = (
+        set()
+        if include_all
+        else {label.strip().casefold() for label in config.anticipation.excluded_actions}
+    )
     return sorted(
         {
             segment.label.casefold()

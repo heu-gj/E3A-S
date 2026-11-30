@@ -20,7 +20,7 @@ def _memory_module(config=None):
 
 
 def test_short_occlusion_preserves_id_and_expired_slots_get_new_ids():
-    module = _memory_module()
+    module = _memory_module(MemoryConfig(retire_after_sec=3.0))
     queries = torch.eye(2).unsqueeze(0)
     entities = queries.unsqueeze(1).expand(-1, 2, -1, -1)
     patches = torch.tensor([[[[1.0, 0.0]], [[1.0, 0.0]]]])
@@ -46,6 +46,43 @@ def test_short_occlusion_preserves_id_and_expired_slots_get_new_ids():
     assert status["entity_lost"].tolist() == [[False, False]]
     assert recovered.last_seen_sec[0, 0] == 5.0
     assert module.initial(queries, times).ids.count_nonzero() == 0
+
+
+def test_slot_retirement_and_birth_are_independent_of_window_boundaries():
+    module = _memory_module(MemoryConfig(retire_after_sec=4.0))
+    queries = torch.tensor([[[1.0, 0.0]]])
+    entities = torch.eye(2)[None, :, None, :]
+    visibility = torch.full((1, 2, 1), 10.0)
+    times = torch.tensor([[0.0, 10.0]])
+    initial = module.initial(queries, times)
+
+    combined, full = module.commit(
+        initial, entities, entities, visibility, times, initial_queries=queries
+    )
+    first, _ = module.commit(
+        initial,
+        entities[:, :1],
+        entities[:, :1],
+        visibility[:, :1],
+        times[:, :1],
+        initial_queries=queries,
+    )
+    split, overlap = module.commit(
+        first, entities, entities, visibility, times, initial_queries=queries
+    )
+
+    assert full["entity_frame_ids"].tolist() == [[[1], [2]]]
+    assert overlap["entity_frame_ids"].tolist() == [[[0], [2]]]
+    assert combined.ids.tolist() == split.ids.tolist() == [[2]]
+    assert combined.first_seen_sec.tolist() == split.first_seen_sec.tolist() == [[10.0]]
+    torch.testing.assert_close(combined.identity, split.identity)
+    torch.testing.assert_close(combined.state, split.state)
+
+    expired, status = module.commit(
+        first, entities, entities, -visibility, times, initial_queries=queries
+    )
+    assert expired.ids.tolist() == [[0]]
+    assert not status["entity_lost"].any()
 
 
 def test_second_window_forecast_trains_the_first_window_existing_identity_write():

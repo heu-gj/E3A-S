@@ -82,6 +82,12 @@ class TinyEntityModel(nn.Module):
         }, None
 
 
+def test_auto_training_requires_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="cannot see a CUDA GPU"):
+        runner.train(RunConfig(device="auto"))
+
+
 def test_runner_trains_resumes_and_exports_unlabeled_test(monkeypatch, tmp_path):
     def make_loader(config, *, split):
         foreground = [[1, 0], [0, 0]] if split != "test" else [[-1, -1], [-1, -1]]

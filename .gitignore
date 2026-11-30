@@ -9,5 +9,7 @@ outputs/
 /data/
 /third_party/entitysam/
 /third_party/sam3/
+/third_party/sam3-main/
+/third_party/sam3-main.zip
 /third_party/videomt/
 /third_party/vggt-omega/examples/

@@ -31,6 +31,7 @@ class E3AStream:
         "entity_center_valid",
         "entity_centers_3d_reference",
         "contact_logits",
+        "action_segmentation_logits",
     )
 
     def __init__(self, model: E3A, window_size: int) -> None:

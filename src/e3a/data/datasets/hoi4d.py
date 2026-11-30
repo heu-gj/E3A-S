@@ -1,5 +1,5 @@
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from ..action_segmentation import IGNORE_ACTION, SegmentationRecording
 from ..video import read_frames, video_info
 from ..windows import sample_observation_windows
 from .hoi4d_annotations import ActionSegment, read_action_annotation, read_motion_mask
@@ -26,6 +27,8 @@ class _Sequence:
     intrinsics: torch.Tensor | None
     action_segments: tuple[ActionSegment, ...] | None
     action_coverage_end_sec: float
+    num_frames: int
+    segmentation: SegmentationRecording | None
 
 
 class HOI4DDataset(Dataset[dict[str, Any]]):
@@ -42,6 +45,9 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
         image_size: Sequence[int] | None = None,
         include_depth: bool = False,
         exhaustive_motion_masks: bool = False,
+        segment_actions: bool = False,
+        segmentation_recordings: Mapping[str, SegmentationRecording] | None = None,
+        segmentation_official: bool = False,
     ) -> None:
         if not sequence_ids or len(set(sequence_ids)) != len(sequence_ids):
             raise ValueError("Provide a non-empty list of distinct HOI4D sequence IDs.")
@@ -52,7 +58,12 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
         extracted = root / "extracted" if (root / "extracted").is_dir() else root
         self.include_depth = include_depth
         self.exhaustive_motion_masks = exhaustive_motion_masks
-        self._windows: list[tuple[_Sequence, range]] = []
+        self.segment_actions = segment_actions
+        self.segmentation_sequences = tuple(sequence_ids)
+        self.segmentation_official = segmentation_official
+        self._windows: list[tuple[_Sequence, range, int]] = []
+        if segment_actions and (frame_stride != 1 or window_stride > frames_per_window):
+            raise ValueError("Action segmentation needs windows that cover every sampled frame.")
 
         for sequence_id in sequence_ids:
             sequence_path = PurePosixPath(sequence_id)
@@ -65,6 +76,18 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
                 raise ValueError(f"Expected a relative HOI4D sequence ID, got {sequence_id!r}")
             rgb_path = extracted / "release/HOI4D_release" / sequence_path / "align_rgb/image.mp4"
             num_frames, fps, source_size = video_info(rgb_path)
+            recording = (
+                segmentation_recordings[sequence_id]
+                if segmentation_recordings is not None
+                else None
+            )
+            if recording is not None and recording.frame_indices[-1] >= num_frames:
+                raise ValueError(
+                    f"Action segmentation mapping exceeds RGB video length: {sequence_id}."
+                )
+            length = num_frames if recording is None else len(recording.frame_indices)
+            if segment_actions and length < frames_per_window:
+                raise ValueError(f"{sequence_id} is shorter than the action segmentation window.")
             target_size = source_size if image_size is None else (image_size[0], image_size[1])
             annotation_dir = extracted / "annotations/HOI4D_annotations" / sequence_path
             depth_path = (
@@ -107,14 +130,18 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
                 intrinsics=intrinsics,
                 action_segments=segments,
                 action_coverage_end_sec=coverage,
+                num_frames=length,
+                segmentation=recording,
             )
             self._windows.extend(
-                (sequence, indices)
-                for indices in sample_observation_windows(
-                    num_frames,
-                    frames_per_window=frames_per_window,
-                    frame_stride=frame_stride,
-                    window_stride=window_stride,
+                (sequence, indices, ordinal)
+                for ordinal, indices in enumerate(
+                    sample_observation_windows(
+                        length,
+                        frames_per_window=frames_per_window,
+                        frame_stride=frame_stride,
+                        window_stride=window_stride,
+                    )
                 )
             )
 
@@ -132,9 +159,13 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
         ]
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        sequence, indices = self._windows[index]
+        sequence, positions, ordinal = self._windows[index]
+        recording = sequence.segmentation
+        indices = (
+            positions if recording is None else tuple(recording.frame_indices[i] for i in positions)
+        )
         rgb = read_frames(sequence.rgb_path, indices, sequence.image_size)
-        frame_indices = torch.arange(indices.start, indices.stop, indices.step)
+        frame_indices = torch.tensor(list(indices), dtype=torch.long)
         timestamps = frame_indices.to(torch.float64) / sequence.fps
         semantic = np.full((len(indices), *sequence.image_size), -1, dtype=np.int16)
         instances = np.full_like(semantic, -1)
@@ -180,7 +211,7 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
             depth_raw = torch.from_numpy(depth.astype(np.float32)).unsqueeze(1)
             annotations.update(depth_raw=depth_raw, depth_valid=depth_raw > 0)
 
-        return {
+        sample = {
             "sequence_id": sequence.sequence_id,
             "rgb": torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous().float().div_(255),
             "frame_indices": frame_indices,
@@ -188,3 +219,18 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
             "cutoff_sec": timestamps[-1],
             "annotations": annotations,
         }
+        if self.segment_actions:
+            sample.update(
+                segmentation_positions=torch.arange(
+                    positions.start, positions.stop, positions.step
+                ),
+                segmentation_length=sequence.num_frames,
+                segmentation_window_index=ordinal,
+            )
+            if recording is not None:
+                labels = recording.targets
+                annotations["segmentation_labels"] = torch.tensor(
+                    [labels[i] if labels is not None else IGNORE_ACTION for i in positions],
+                    dtype=torch.long,
+                )
+        return sample

@@ -79,7 +79,16 @@ class EntityMemoryUpdate(nn.Module):
     def prepare(self, memory: EntityMemory, queries: Tensor, timestamps: Tensor) -> EntityMemory:
         novel = timestamps > memory.cutoff_sec[:, None]
         first = timestamps.masked_fill(~novel, torch.inf).amin(dim=1)
-        expired = (memory.ids > 0) & (first[:, None] - memory.last_seen_sec > self.retire_after_sec)
+        return self._retire(memory, queries, first, novel.any(dim=1))
+
+    def _retire(
+        self, memory: EntityMemory, queries: Tensor, time: Tensor, novel: Tensor
+    ) -> EntityMemory:
+        expired = (
+            novel[:, None]
+            & (memory.ids > 0)
+            & (time[:, None] - memory.last_seen_sec > self.retire_after_sec)
+        )
         geometry = memory.geometry
         if geometry is not None:
             geometry = replace(
@@ -113,22 +122,76 @@ class EntityMemoryUpdate(nn.Module):
             self.appearance(patches.to(self.appearance.weight.dtype)).float(), dim=-1
         )
 
-    def _continuous_observations(self, candidates, similarity, memory, timestamps):
-        """Require appearance confirmation after an occlusion, up to the retirement horizon."""
-        latest = memory.last_seen_sec
-        accepted = []
-        for time, visible, affinity in zip(
-            timestamps.T, candidates.unbind(1), similarity.unbind(1)
-        ):
-            gap = time[:, None] - latest
-            valid = visible & (
-                (memory.ids == 0)
-                | (gap <= self.config.lost_after_sec)
-                | ((gap <= self.retire_after_sec) & (affinity >= self.config.reid_similarity))
-            )
-            latest = torch.where(valid, time[:, None], latest)
-            accepted.append(valid)
-        return torch.stack(accepted, dim=1)
+    def _advance(
+        self,
+        memory: EntityMemory,
+        entities: Tensor,
+        appearance: Tensor,
+        patches: Tensor,
+        background: Tensor,
+        visibility: Tensor,
+        time: Tensor,
+        novel: Tensor,
+        queries: Tensor,
+    ) -> tuple[EntityMemory, Tensor, Tensor, Tensor]:
+        memory = self._retire(memory, queries, time, novel)
+        vacant = memory.ids == 0
+        history = memory.identity.float() @ patches.transpose(1, 2)
+        support = memory.presence.unsqueeze(-1)
+        logits = torch.cat((6 * (appearance + support * history), background), dim=1)
+        assignments = logits.softmax(dim=1)
+        foreground = assignments[:, :-1]
+        confidence = visibility.sigmoid() * foreground.amax(dim=-1) * novel[:, None]
+        won = F.one_hot(assignments.argmax(dim=1), logits.shape[1]).any(dim=1)[:, :-1]
+        affinity = history.gather(-1, foreground.argmax(dim=-1, keepdim=True)).squeeze(-1)
+        gap = time[:, None] - memory.last_seen_sec
+        continuous = (gap <= self.config.lost_after_sec) | (affinity >= self.config.reid_similarity)
+        born = vacant & won & (confidence >= self.config.birth_threshold)
+        observed = ~vacant & continuous & won & (confidence >= self.config.observation_threshold)
+        confirmed = born | observed
+        new_ids = memory.next_id[:, None] + born.long().cumsum(dim=1) - 1
+        ids = torch.where(born, new_ids, memory.ids)
+
+        writes = confirmed | vacant if self.training else confirmed
+        weight = confidence * writes
+        descriptor = F.normalize(foreground @ patches, dim=-1).to(memory.identity)
+        gate = self.identity_gate(torch.cat((memory.identity, descriptor), dim=-1))
+        gate = gate.squeeze(-1).sigmoid() * weight * self.config.identity_write_rate
+        gate = gate.masked_fill(born, 0)
+        updated_identity = F.normalize(
+            torch.lerp(memory.identity.float(), descriptor.float(), gate.float().unsqueeze(-1)),
+            dim=-1,
+        ).to(memory.identity)
+        identity = torch.where((gate > 0)[..., None], updated_identity, memory.identity)
+        identity = torch.where(born[..., None], descriptor, identity)
+
+        horizon = self.config.lost_after_sec
+        since_seen = gap.clamp(0, horizon)
+        previous_gap = (memory.cutoff_sec[:, None] - memory.last_seen_sec).nan_to_num(nan=0.0)
+        elapsed = (since_seen - previous_gap.clamp(0, horizon)).clamp_min(0)
+        elapsed = elapsed.masked_fill(vacant | ~novel[:, None], 0).to(memory.state)
+        prior = memory.state + self.missing_state(elapsed[..., None]) * support.to(memory.state)
+        proposed = self.state_update(
+            entities.to(prior).flatten(0, 1), prior.flatten(0, 1)
+        ).reshape_as(prior)
+        state = torch.lerp(prior, proposed, weight.to(prior).unsqueeze(-1))
+
+        return (
+            replace(
+                memory,
+                identity=identity,
+                state=state,
+                ids=ids,
+                presence=torch.maximum(memory.presence, weight),
+                first_seen_sec=torch.where(born, time[:, None], memory.first_seen_sec),
+                last_seen_sec=torch.where(confirmed, time[:, None], memory.last_seen_sec),
+                cutoff_sec=torch.where(novel, time, memory.cutoff_sec),
+                next_id=memory.next_id + born.sum(dim=1),
+            ),
+            confirmed,
+            logits,
+            gate,
+        )
 
     def commit(
         self,
@@ -140,104 +203,44 @@ class EntityMemoryUpdate(nn.Module):
         *,
         initial_queries: Tensor | None = None,
     ) -> tuple[EntityMemory, dict[str, Tensor]]:
-        memory = self.prepare(
-            memory, entities[:, 0] if initial_queries is None else initial_queries, timestamps
-        )
+        initial_queries = entities[:, 0] if initial_queries is None else initial_queries
+        memory = self.prepare(memory, initial_queries, timestamps)
+        prior_ids = memory.ids
         queries = F.normalize(self.query(entities).float(), dim=-1)
         appearance = torch.einsum("btkd,btpd->btkp", queries, patches)
-        history = torch.einsum("bkd,btpd->btkp", memory.identity.float(), patches)
-        support = memory.presence[:, None, :, None]
         background = self.background(patches.to(self.background.weight.dtype)).transpose(-1, -2)
-        logits = torch.cat((6 * (appearance + support * history), background), dim=2)
-        assignments = logits.softmax(dim=2)
-        foreground = assignments[:, :, :-1]
-        evidence = foreground.amax(dim=-1)
-        confidence = visibility.float().sigmoid() * evidence
         novel = timestamps > memory.cutoff_sec[:, None]
-        confidence = confidence * novel.unsqueeze(-1)
-        observations = F.normalize(torch.einsum("btkp,btpd->btkd", foreground, patches), dim=-1)
-        winners = F.one_hot(assignments.argmax(dim=2), num_classes=assignments.shape[2])
-        wins_patch = winners[..., :-1].any(dim=2)
-        observed = (confidence >= self.config.observation_threshold) & wins_patch
-        birth_evidence = (confidence >= self.config.birth_threshold) & wins_patch
-        best_patch = foreground.argmax(dim=-1, keepdim=True)
-        identity_similarity = history.gather(dim=-1, index=best_patch).squeeze(-1)
-        continuous = self._continuous_observations(
-            observed | birth_evidence, identity_similarity, memory, timestamps
-        )
-        observed = observed & continuous
-        birth_evidence = birth_evidence & continuous
-        births = (memory.ids == 0) & birth_evidence.any(dim=1)
-        new_ids = memory.next_id[:, None] + births.long().cumsum(dim=1) - 1
-        ids = torch.where(births, new_ids, memory.ids)
-
-        writes = observed | birth_evidence
-        # Unallocated slots use soft evidence during training to learn discovery.
-        if self.training:
-            writes = writes | (memory.ids[:, None] == 0)
-        weights = confidence * writes
-        descriptor = F.normalize((observations * weights.unsqueeze(-1)).sum(dim=1), dim=-1)
-        gate = self.identity_gate(
-            torch.cat((memory.identity, descriptor.to(memory.identity)), dim=-1)
-        )
-        gate = gate.squeeze(-1).sigmoid() * weights.amax(dim=1) * self.config.identity_write_rate
-        if not self.training:
-            gate = gate * (ids > 0)
-        gate = gate.masked_fill(births, 0)
-        identity = F.normalize(
-            torch.lerp(memory.identity.float(), descriptor.float(), gate.float().unsqueeze(-1)),
-            dim=-1,
-        )
-        identity = torch.where((gate > 0).unsqueeze(-1), identity, memory.identity)
-        identity = torch.where(births.unsqueeze(-1), descriptor, identity).to(memory.identity.dtype)
-
-        state_weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-6)
-        state_observation = (entities * state_weights.unsqueeze(-1)).sum(dim=1).to(memory.state)
-        elapsed = (timestamps[:, -1] - memory.cutoff_sec).nan_to_num(posinf=0)
-        elapsed = elapsed.clamp(max=self.config.lost_after_sec).to(memory.state)
-        prior = memory.state + self.missing_state(elapsed[:, None, None]) * support.squeeze(1).to(
-            memory.state
-        )
-        proposed = self.state_update(
-            state_observation.flatten(0, 1), prior.flatten(0, 1)
-        ).reshape_as(prior)
-        state_gate = weights.amax(dim=1)
-        if not self.training:
-            state_gate = state_gate * (ids > 0)
-        state = torch.lerp(prior, proposed, state_gate.to(prior).unsqueeze(-1))
-
-        time_grid = timestamps.unsqueeze(-1)
-        confirmed = (observed | (births[:, None] & birth_evidence)) & (ids[:, None] > 0)
-        first_seen = time_grid.masked_fill(~birth_evidence, torch.inf).amin(dim=1)
-        first_seen = torch.where(births, first_seen, memory.first_seen_sec)
-        confirmed &= time_grid >= first_seen[:, None]
-        last_seen = torch.maximum(
-            memory.last_seen_sec, time_grid.masked_fill(~confirmed, -torch.inf).amax(dim=1)
-        )
-        presence = torch.maximum(memory.presence, weights.amax(dim=1))
-        cutoff = timestamps[:, -1]
-        unseen_sec = cutoff[:, None] - last_seen
-        lost = (ids > 0) & (unseen_sec > self.config.lost_after_sec)
-        updated = EntityMemory(
-            identity,
-            state,
-            ids,
-            presence,
-            first_seen,
-            last_seen,
-            cutoff,
-            memory.next_id + births.sum(dim=1),
-        )
-        return updated, {
-            "entity_ids": ids,
-            "entity_prior_ids": memory.ids,
+        observations, frame_ids, patch_logits = [], [], []
+        for frame in range(timestamps.shape[1]):
+            memory, observed, logits, gate = self._advance(
+                memory,
+                entities[:, frame],
+                appearance[:, frame],
+                patches[:, frame],
+                background[:, frame],
+                visibility[:, frame].float(),
+                timestamps[:, frame],
+                novel[:, frame],
+                initial_queries,
+            )
+            observations.append(observed)
+            frame_ids.append(memory.ids.masked_fill(~novel[:, frame, None], 0))
+            patch_logits.append(logits)
+        confirmed = torch.stack(observations, dim=1)
+        unseen_sec = memory.cutoff_sec[:, None] - memory.last_seen_sec
+        lost = (memory.ids > 0) & (unseen_sec > self.config.lost_after_sec)
+        return memory, {
+            "entity_ids": memory.ids,
+            "entity_frame_ids": torch.stack(frame_ids, dim=1),
+            "entity_prior_ids": prior_ids,
             "entity_observed": confirmed,
             "entity_lost": lost,
-            "entity_occluded": (ids > 0) & ~lost & ~confirmed[:, -1],
-            "entity_state_confidence": presence * (-unseen_sec / self.config.lost_after_sec).exp(),
-            "entity_first_seen_sec": first_seen,
+            "entity_occluded": (memory.ids > 0) & ~lost & ~confirmed[:, -1],
+            "entity_state_confidence": memory.presence
+            * (-unseen_sec / self.config.lost_after_sec).exp(),
+            "entity_first_seen_sec": memory.first_seen_sec,
             "entity_identity_gate": gate,
-            "entity_patch_logits": logits,
+            "entity_patch_logits": torch.stack(patch_logits, dim=1),
             "identity_patch_features": patches,
             "new_observation_frames": novel,
         }

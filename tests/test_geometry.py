@@ -23,6 +23,7 @@ def _anchors(points):
         fine_centers=torch.tensor([[[0.0, 0.0, 2.0]]]),
         fine_center_valid=torch.ones(1, 1, dtype=torch.bool),
         center_times=torch.tensor([[1.0]]),
+        center_mask_areas=torch.tensor([[16]]),
         reference_from_window=Similarity.identity(points, valid=True),
         reference_start_sec=torch.tensor([0.0]),
     )
@@ -89,6 +90,17 @@ def test_visible_surface_center_and_alignment_failure_start_a_new_reference():
     assert occluded.fine_center_valid.all()
     assert occluded.center_times.item() == 2
     assert not predictions["entity_displacement_valid"].any()
+    assert occluded.center_mask_areas.item() == 16
+    predictions["mask_logits"][..., 2:] = -6
+    measure_entities(predictions, config)
+    identity = Similarity.identity(points, valid=True)
+    partial = commit_geometry(
+        predictions, torch.tensor([[3.5]]), points, valid, config, memory, identity
+    )
+    assert partial.center_mask_areas.item() == 8
+    assert predictions["entity_center_valid"].all()
+    assert not predictions["entity_displacement_valid"].any()
+    assert predictions["entity_velocity_3d"].count_nonzero() == 0
     predictions["entity_center_valid"].fill_(True)
     failed = Similarity.identity(points, valid=False)
     memory = commit_geometry(

@@ -1,4 +1,5 @@
 # @package _global_
+device: cuda
 sources:
   hoi4d:
     source: hoi4d

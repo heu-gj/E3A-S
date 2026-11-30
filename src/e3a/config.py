@@ -30,6 +30,8 @@ class DataConfig:
     episode_windows: int = 2
     exhaustive_motion_masks: bool = False
     supervise_actions: bool | None = None
+    supervise_segmentation: bool | None = None
+    segmentation_manifest: Path | None = None
 
 
 HOI4DConfig = DataConfig
@@ -74,6 +76,7 @@ class GeometryConfig:
     coarse_weight: float = 1.0
     use_registered_depth: bool = False
     entity_center_weight: float = 1.0
+    min_motion_mask_area_ratio: float = 0.8
 
 
 @dataclass
@@ -87,6 +90,8 @@ class ModelConfig:
     predict_contact: bool = False
     action_labels: list[str] = field(default_factory=list)
     noun_labels: list[str] = field(default_factory=list)
+    segmentation_labels: list[str] = field(default_factory=list)
+    segmentation_use_entities: bool = True
     anticipation_horizon_sec: float = 2.0
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     geometry: GeometryConfig = field(default_factory=GeometryConfig)
@@ -102,6 +107,13 @@ class AnticipationConfig:
     target_weight: float = 1.0
     onset_weight: float = 1.0
     noun_weight: float = 1.0
+    action_weight: float = 1.0
+
+
+@dataclass
+class ActionSegmentationConfig:
+    enabled: bool = False
+    weight: float = 1.0
 
 
 @dataclass
@@ -144,6 +156,7 @@ class RunConfig:
     training: TrainingConfig = field(default_factory=TrainingConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     anticipation: AnticipationConfig = field(default_factory=AnticipationConfig)
+    segmentation: ActionSegmentationConfig = field(default_factory=ActionSegmentationConfig)
     device: str = "auto"
     output_dir: Path = Path("outputs/e3a")
     sources: dict[str, DataConfig] = field(default_factory=dict)

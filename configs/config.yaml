@@ -21,6 +21,10 @@ anticipation:
   target_weight: 1.0
   onset_weight: 1.0
 
+segmentation:
+  enabled: false
+  weight: 1.0
+
 training:
   epochs: 1
   learning_rate: 0.0001

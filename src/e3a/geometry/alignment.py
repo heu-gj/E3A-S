@@ -52,6 +52,7 @@ class GeometryMemory:
     fine_centers: Tensor
     fine_center_valid: Tensor
     center_times: Tensor
+    center_mask_areas: Tensor
     reference_from_window: Similarity
     reference_start_sec: Tensor
 

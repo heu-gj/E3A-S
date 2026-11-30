@@ -17,6 +17,8 @@ VISOR 单独评估使用 VISOR 官方划分和图像自身帧号，人工 Mask �
 
 本地默认配置索引到 15,853 个训练片段（127 个视频）、2,103 个验证片段（29 个视频）、4,150 个无标签测试片段（21 个视频）。测试预测附带 `narration_id` 对应的 `sample_id`、实际 RGB 截止时间、协议截止时间和动词排序。Top-5 宏召回率在本地验证真值类别上平均，训练词表外的真值计为未命中。验证和测试覆盖的是满足稀疏观察条件的片段，分数与官方连续视频的 Verb、Noun、Action 排行榜分开报告。
 
+`experiment=epic_visor_actions_432x768` 在动作开始前 1 秒截止，往前最多 8 秒取 8 张 VISOR 图像。本地覆盖 2,886 个训练片段和 131 个验证片段。带完整动词和名词标签的片段另外监督二者在同一槽位上的联合概率，权重为 `anticipation.action_weight`。
+
 如果 VISOR 权重将用于 EPIC 实验，在 VISOR 的训练和验证配置中设置 `data.hold_out_epic_eval=true`。该开关根据 EPIC 验证和测试 CSV 留出相应视频，包括 VISOR 训练划分中的 19 个 EPIC 验证视频。
 
 同一实验同时训练 `visor` 和 `epic_visor` 时，EPIC 训练只从 VISOR 的 train 图像目录取帧。这样可把本地与 EPIC 训练划分相交的 32 个 VISOR 验证视频排除在联合训练之外。独立的 EPIC 实验继续使用上面的 15,853 个训练片段。
@@ -49,7 +51,7 @@ print(result.epochs[-1].source_loss_counts)
 print(val(config, checkpoint=result.last_checkpoint, source="egoexo").metrics)
 ```
 
-正式实验用 `experiment=joint_egocentric`，填写 `sources.hoi4d.sequences` 后指定训练预算。默认按 HOI4D、VISOR、Ego-Exo4D 的 2:1:1 比例取批，第一 epoch 冻结 VGGT-Ω，后续解冻第 20 层起的骨干和原生预测头。需要切换实验时可修改 `source_weights`、`training.backbone_warmup_epochs`、`training.backbone_train_from_layer`。每个数据源单独验证，并用 `selection_source` 选择最佳模型的评估来源。checkpoint 保存构建模型需要的设置。
+正式实验用 `experiment=joint_egocentric`，填写 `sources.hoi4d.sequences` 后指定训练预算。该预设使用 CUDA。默认按 HOI4D、VISOR、Ego-Exo4D 的 2:1:1 比例取批，第一 epoch 冻结 VGGT-Ω，后续解冻第 20 层起的骨干和原生预测头。需要切换实验时可修改 `source_weights`、`training.backbone_warmup_epochs`、`training.backbone_train_from_layer`。每个数据源单独验证，并用 `selection_source` 选择最佳模型的评估来源。checkpoint 保存构建模型需要的设置。
 
 VISOR 自动关闭记忆并监督当前帧手–物接触，接触标签区分有标注目标、无接触、接触未标注目标。HOI4D 的原始局部 Mask ID 只用于窗内监督。Ego-Exo4D 监督跨窗身份及官方确认的实例缺席，只有当前相机已登记的轨迹均有标注时才监督 Patch 背景。长窗可以用 `episode_windows` 设置，失活身份仅在外观证据满足阈值时恢复，过期槽位复用时分配新 ID。 [VISOR 接触标注格式](https://github.com/epic-kitchens/VISOR-VIS)
 
@@ -94,4 +96,28 @@ print(prediction.frame["mask_logits"].shape, prediction.forecast.keys())
 
 ## HOI4D 核验多候选子集
 
-`data.target_annotations` 继续接收核验后的 JSONL。每行的 `sequence_id`、`event_start_sec`、`verb` 和 `target_instance_id` 标识未来动作及目标。对已核验的多候选样本，加上包含目标在内、至少两个不同正整数的 `candidate_instance_ids`。只有这些候选均在截止点前的标注中可见，评估才计入 `verified_multi_candidate_count`。关联由独立核验提供，评估按预测 Mask 取得槽位对应。此工作区仍需提供正式核验列表。
+`data.target_annotations` 接收核验后的 JSONL。每行的 `sequence_id`、`event_start_sec`、`verb` 和 `target_instance_id` 标识未来动作及目标。对多候选样本，加上包含目标在内、至少两个不同正整数的 `candidate_instance_ids`。核验时结合观察窗的 RGB、候选 Mask，以及截止后的实际交互，排除手、同一物体的部件和目标不明确的事件。模型输入截止于观测窗口末帧。
+
+HOI4D 多候选评估以完整末窗的观测标注判定候选资格，包含与前窗重叠的源帧。逐帧 Mask、框和几何监督继续用新增帧去重。评估用预测 Mask 建立对应，并通过源帧和实体 ID 检查同一槽位是否已经换过实体。漏检、未定位和槽位回收后的旧目标仍计入已核验样本的分母。结果分别报告目标准确率、目标与动词联合准确率、匹配覆盖率和未定位率。末帧有 Mask 标注的样本还按目标在末帧可见、仅在更早帧可见分组。后一组反映可用标注，物理遮挡原因仍由核验记录确认。
+
+使用同一套训练、验证和测试录像分割，同一份核验文件和同一训练预算，运行 `geometry_memory_ablation(config)` 生成四组配置。四组保留相同的骨干和几何辅助监督，关闭跨窗 Sim(3) 对齐。建议分别公布截止点数量和独立录像数量。同一事件在不同截止点可能出现多次。
+
+## HOI4D Action Segmentation
+
+`experiment=hoi4d_action_segmentation` 在 CUDA 上启用逐帧动作头，默认输入 `432×768`。PyCharm 或其他 Python 会话通过 `load_config("configs", overrides=["experiment=hoi4d_action_segmentation"])` 加载，使用同一套 `train(config)`、`val(config, checkpoint=...)` 和 `test(config, checkpoint=...)` 入口。通用实验也可设 `segmentation.enabled=true`，通过 `data.supervise_segmentation=false` 排除特定 HOI4D 来源。动作预判和动作分割可以同时启用，其他数据源继续按自己的标注训练。分割损失权重是 `segmentation.weight`。
+
+使用原始 HOI4D 时，在 `data.sequences.train/val/test` 提供互斥的原始录像 ID。模型从训练录像建立独立分割词表，逐帧监督来自 `action/color.json`。明确标注的 `rest` 和 `stop` 保留在分割词表。未标注的时间和有冲突的标签不参与损失与评分。训练词表外的验证类别计为误差。只有动作标签的录像仍可参与训练。
+
+启用跨窗记忆时，观察窗少于 `data.episode_windows` 的录像使用实际可用的窗口数，并按窗口数分别组批。
+
+使用挑战赛数据时，将经核验的 RGB 对齐文件设置为 `data.segmentation_manifest`，也可通过 `HOI4D_ACTION_SEGMENTATION_MANIFEST` 指定。该 JSON 包含以下字段。
+
+| 字段 | 内容 |
+| --- | --- |
+| `official` | 布尔值。为 `true` 时校验 19 类、2,971 条 Train 与 Val 合计序列、892 条 Test 序列以及每段 150 个采样点。 |
+| `labels` | 字符串数组，按挑战赛类别数字 ID 排列，名称小写。 |
+| `splits` | `train`、`val`、`test` 三个有序数组，每条记录包含 `sequence_id` 与 `frame_indices`。Train 和 Val 还需提供 `labels`，即每个位置的数值真值。无标签 Test 可以省略该字段。 |
+
+每条记录的 `frame_indices` 是映射到原始 RGB 的零基帧号。Test 数组按官方 HDF5 行序排列。官方 Train 内固定抽取 Val，公开所用清单。完整录制的 RGB 路径与既有 HOI4D 数据加载器一致。项目页提供挑战数据入口，官方测试 RGB 对齐和官方行序需通过对应数据核验。[HOI4D Action Segmentation](https://github.com/hoi4d/HOI4D_ActionSeg)
+
+验证将重叠窗的 logits 按源帧合并，按完整录像报告 Acc、Edit、F1@10/25/50。单独训练分割时按验证 F1@50 选 checkpoint。测试输出 `action_segmentation_predictions.jsonl`，包含源帧、类别和动作区间。官方模式还输出 `pred.npy`，形状为 `(892, 150)`。场景特征对照可设 `model.segmentation_use_entities=false` 和 `model.write_scene_registers=false`。

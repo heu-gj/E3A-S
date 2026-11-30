@@ -17,12 +17,19 @@ class AnticipationHead(nn.Module):
         self.noun = nn.Linear(dim, num_nouns) if num_nouns else None
 
     def forward(
-        self, relations: Tensor, visibility_logits: Tensor, target_presence: Tensor | None = None
+        self,
+        relations: Tensor,
+        visibility_logits: Tensor,
+        target_presence: Tensor | None = None,
+        *,
+        frame_valid: Tensor | None = None,
     ) -> dict[str, Tensor]:
         reliability = visibility_logits.sigmoid()
-        time_weights = (
-            self.temporal_score(relations).squeeze(-1) + reliability.clamp_min(1e-6).log()
-        ).softmax(dim=1)
+        scores = self.temporal_score(relations).squeeze(-1) + reliability.clamp_min(1e-6).log()
+        if frame_valid is not None:
+            scores = scores.masked_fill(~frame_valid, -torch.inf)
+            reliability = reliability.masked_fill(~frame_valid, 0)
+        time_weights = scores.softmax(dim=1)
         entities = (relations * time_weights.unsqueeze(-1)).sum(dim=1)
         presence = reliability.amax(dim=1)
         pooled = (entities * presence.unsqueeze(-1)).sum(dim=1)

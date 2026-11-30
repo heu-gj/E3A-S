@@ -1,3 +1,7 @@
+import torch
+from torch import Tensor
+
+
 def forward_window(
     model,
     window,
@@ -7,6 +11,7 @@ def forward_window(
     previous_cutoff=None,
     forecast_context=None,
     use_memory=None,
+    segment_actions: bool | None = None,
 ):
     """Apply a window and exclude previously scored frames in a paired episode."""
     options = {}
@@ -16,6 +21,8 @@ def forward_window(
         options["forecast_context"] = forecast_context
     if use_memory is not None and getattr(model, "memory_update", None) is not None:
         options["use_memory"] = use_memory
+    if segment_actions is not None and getattr(model, "segmentation_head", None) is not None:
+        options["segment_actions"] = segment_actions
     if "view_indices" in window:
         options["view_indices"] = window["view_indices"]
     outputs, memory = model(window["rgb"].to(device), window["frame_timestamps_sec"], **options)
@@ -24,3 +31,38 @@ def forward_window(
             window["frame_timestamps_sec"] > previous_cutoff[:, None]
         ).to(device)
     return outputs, memory
+
+
+def forecast_slot_valid(
+    window: dict,
+    outputs: dict[str, Tensor],
+    history: list[tuple[Tensor, Tensor]],
+    *,
+    training: bool = False,
+) -> Tensor | None:
+    """Resolve overlap by source frame and keep the slot's current ID generation."""
+    if "entity_frame_ids" not in outputs:
+        return None
+    ids = outputs["entity_frame_ids"]
+    frames = window["frame_indices"].to(ids.device)
+    known = outputs["new_observation_frames"]
+    for earlier_frames, earlier_ids in reversed(history):
+        same_frame = frames[:, :, None] == earlier_frames[:, None, :]
+        found = same_frame.any(dim=-1)
+        positions = same_frame.long().argmax(dim=-1)
+        previous = earlier_ids.gather(1, positions[..., None].expand_as(ids))
+        ids = torch.where((found & ~known)[..., None], previous, ids)
+        known = known | found
+    final = outputs["entity_ids"][:, None]
+    same_id = known[..., None] & (ids == final)
+    return same_id if training else same_id & (final > 0)
+
+
+def remember_frame_ids(
+    window: dict, outputs: dict[str, Tensor], history: list[tuple[Tensor, Tensor]]
+) -> None:
+    if "entity_frame_ids" in outputs:
+        ids = outputs["entity_frame_ids"]
+        frames = window["frame_indices"].to(ids.device)
+        frames = frames.masked_fill(~outputs["new_observation_frames"], -1)
+        history.append((frames, ids))

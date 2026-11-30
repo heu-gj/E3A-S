@@ -26,13 +26,15 @@ def measure_entities(predictions: dict[str, Tensor], config: GeometryConfig) -> 
     points = to_world(unproject(depth.masked_fill(~valid, 0), intrinsics), extrinsics)
     valid = valid & points.isfinite().all(dim=-1)
     probs = predictions["mask_logits"].float().sigmoid()
-    weights = probs.masked_fill(~(probs >= config.mask_threshold), 0)
+    support = probs >= config.mask_threshold
+    weights = probs.masked_fill(~support, 0)
     centers, visible, variance = pool_centers(points, valid, weights)
     visible &= predictions["visibility_logits"].sigmoid() >= config.visibility_threshold
     predictions.update(
         entity_centers_3d=centers.masked_fill(~visible[..., None], 0),
         entity_center_valid=visible,
         entity_center_variance=variance.masked_fill(~visible[..., None], 0),
+        entity_center_mask_area=(support & valid.unsqueeze(2)).sum(dim=(-1, -2)),
     )
 
 
@@ -119,8 +121,12 @@ def commit_geometry(
     good = predictions["entity_center_valid"] & predictions["new_observation_frames"][..., None]
     if "entity_observed" in predictions:
         good = good & predictions["entity_observed"]
+    if "entity_frame_ids" in predictions:
+        good &= predictions["entity_frame_ids"] == predictions["entity_ids"][:, None]
     coarse_visible = coarse_visible & good
     fine_center = _last(predictions["entity_centers_3d"], good)
+    mask_area = _last(predictions["entity_center_mask_area"].unsqueeze(-1), good).squeeze(-1)
+    mask_area = mask_area.masked_fill(~good.any(dim=1), 0)
     observed_time = timestamps[..., None].masked_fill(~good, -torch.inf).amax(dim=1)
     displacement = torch.zeros_like(fine_center)
     valid = torch.zeros_like(good[:, 0])
@@ -130,8 +136,16 @@ def commit_geometry(
     if previous is not None and alignment is not None:
         current_center = alignment.apply(fine_center)
         elapsed = observed_time - previous.center_times
+        previous_area = previous.center_mask_areas
+        comparable_area = torch.minimum(mask_area, previous_area) >= (
+            config.min_motion_mask_area_ratio * torch.maximum(mask_area, previous_area)
+        )
         valid = (
-            alignment.valid[:, None] & good.any(dim=1) & previous.fine_center_valid & (elapsed > 0)
+            alignment.valid[:, None]
+            & good.any(dim=1)
+            & previous.fine_center_valid
+            & comparable_area
+            & (elapsed > 0)
         )
         displacement = (current_center - previous.fine_centers).masked_fill(~valid[..., None], 0)
         velocity = displacement / elapsed.masked_fill(~valid, 1).to(displacement)[..., None]
@@ -149,6 +163,7 @@ def commit_geometry(
         ) / alignment.scale[:, None, None]
         fine_center = torch.where(stale[..., None], previous_center, fine_center)
         observed_time = torch.where(stale, previous.center_times, observed_time)
+        mask_area = torch.where(stale, previous_area, mask_area)
     fine_center_valid = observed_time.isfinite()
     predictions.update(
         entity_displacement_3d=displacement,
@@ -184,6 +199,7 @@ def commit_geometry(
             fine_center.detach(),
             fine_center_valid,
             observed_time,
+            mask_area,
             reference,
             reference_start,
         )

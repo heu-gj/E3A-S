@@ -18,6 +18,7 @@ from .backbones import VGGTOmegaBackbone
 from .entity_interaction import EntityInteraction
 from .entity_memory import EntityMemory, EntityMemoryUpdate
 from .heads import EntityHead
+from .heads.action_segmentation import ActionSegmentationHead
 from .heads.anticipation import AnticipationHead
 from .heads.coarse_geometry import CoarseGeometryHead
 from .heads.relation import EntityRelationHead
@@ -35,7 +36,8 @@ class E3A(nn.Module):
             raise ValueError("Registered depth supervision requires enabled geometry.")
         self.action_labels = tuple(config.action_labels)
         self.noun_labels = tuple(config.noun_labels)
-        for labels in (self.action_labels, self.noun_labels):
+        self.segmentation_labels = tuple(config.segmentation_labels)
+        for labels in (self.action_labels, self.noun_labels, self.segmentation_labels):
             if len(set(labels)) != len(labels) or any(
                 not name.strip() or name != name.strip().casefold() for name in labels
             ):
@@ -85,19 +87,27 @@ class E3A(nn.Module):
             and 0 < geometry.alignment_tolerance < math.inf
             and 0 <= geometry.coarse_weight < math.inf
             and 0 <= geometry.entity_center_weight < math.inf
+            and 0 <= geometry.min_motion_mask_area_ratio <= 1
         ):
             raise ValueError("Invalid geometry thresholds or anchor budget.")
         self.coarse_geometry = (
             CoarseGeometryHead(self.backbone.token_dim) if geometry.enabled else None
         )
-        self.memory_update = (
-            EntityMemoryUpdate(self.backbone.token_dim, config.entity_dim, config.memory)
-            if config.memory.enabled
+        self.segmentation_head = (
+            ActionSegmentationHead(
+                2 * self.backbone.token_dim,
+                config.entity_dim,
+                len(self.segmentation_labels),
+                use_entities=config.segmentation_use_entities,
+            )
+            if self.segmentation_labels
             else None
         )
         self.relation_head = (
             EntityRelationHead(config.entity_dim, predict_contact=config.predict_contact)
-            if self.action_labels or config.predict_contact
+            if self.action_labels
+            or config.predict_contact
+            or (self.segmentation_labels and config.segmentation_use_entities)
             else None
         )
         if self.relation_head is not None:
@@ -111,6 +121,12 @@ class E3A(nn.Module):
                 self.anticipation_horizon_sec,
                 len(self.noun_labels),
             )
+        # Keep all shared parameters initialized identically in memory-on and memory-off runs.
+        self.memory_update = (
+            EntityMemoryUpdate(self.backbone.token_dim, config.entity_dim, config.memory)
+            if config.memory.enabled
+            else None
+        )
 
     def forward(
         self,
@@ -121,6 +137,7 @@ class E3A(nn.Module):
         forecast_context: Tensor | None = None,
         use_memory: bool | None = None,
         view_indices: Tensor | None = None,
+        segment_actions: bool = True,
     ) -> tuple[dict[str, Tensor], EntityMemory | None]:
         """Predict scene geometry and entities for one window."""
         if frame_timestamps_sec.ndim != 2 or frame_timestamps_sec.shape != rgb.shape[:2]:
@@ -274,9 +291,10 @@ class E3A(nn.Module):
                         previous_from_current_translation=alignment.translation,
                     )
                 updated_geometry = commit_geometry(
-                    predictions, timestamps, fine, valid, geometry, previous, alignment
+                    predictions, timestamps, fine, valid, geometry, memory.geometry, alignment
                 )
                 memory = replace(memory, geometry=updated_geometry)
+        relations = None
         if self.relation_head is not None:
             relation_entities = entities
             if self.geometry_relation is not None and geometry.use_hints:
@@ -293,12 +311,20 @@ class E3A(nn.Module):
             predictions["entity_relation_features"] = relations
             if contact is not None:
                 predictions["contact_logits"] = contact
+        if segment_actions and self.segmentation_head is not None and view_indices is None:
+            predictions["action_segmentation_logits"] = self.segmentation_head(
+                predictions["camera_and_register_tokens"],
+                relations,
+                predictions["visibility_logits"],
+            )
         if self.action_labels:
             predictions["forecast_context"] = relations.mean(dim=(1, 2))
             forecast_features = relations
             target_presence = None
+            forecast_frames = None
             if memory is not None:
                 forecast_features = relations + memory_update.read_tokens(memory).unsqueeze(1)
+                forecast_frames = timestamps[..., None] >= memory.first_seen_sec[:, None]
                 target_presence = (
                     memory.presence.masked_fill(diagnostics["entity_lost"], 0)
                     if self.training
@@ -308,7 +334,10 @@ class E3A(nn.Module):
                 forecast_features = forecast_features + forecast_context[:, None, None]
             predictions.update(
                 self.anticipation_head(
-                    forecast_features, predictions["visibility_logits"], target_presence
+                    forecast_features,
+                    predictions["visibility_logits"],
+                    target_presence,
+                    frame_valid=forecast_frames,
                 )
             )
         return predictions, memory

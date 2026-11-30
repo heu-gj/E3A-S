@@ -10,8 +10,9 @@ from omegaconf import OmegaConf
 
 from .artifacts import atomic_output
 from .checkpoint import checkpoint_model_config, load_checkpoint, model_metadata
-from .config import ModelConfig, RunConfig
+from .config import ActionSegmentationConfig, AnticipationConfig, ModelConfig, RunConfig
 from .data import build_dataloader
+from .data.action_segmentation import segmentation_supervised
 from .data.loader import uses_memory
 from .evaluation.loop import EvaluationResult, evaluate
 from .experiments import action_supervised, anticipation_targets, data_sources, resolve_model_config
@@ -31,10 +32,16 @@ class TrainingResult:
     validations: dict[str, EvaluationResult] = field(default_factory=dict)
 
 
-def _device(config: RunConfig) -> torch.device:
-    if config.device != "auto":
-        return torch.device(config.device)
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def _device(config: RunConfig, *, training: bool = False) -> torch.device:
+    name = config.device
+    if name == "auto":
+        name = "cuda" if training or torch.cuda.is_available() else "cpu"
+    device = torch.device(name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is required for this run, but the current Python process cannot see a CUDA GPU."
+        )
+    return device
 
 
 def build_model(config: RunConfig) -> E3A:
@@ -58,7 +65,7 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
         for name, source in sources.items()
     }
     for source in source_data.values():
-        for key in ("root", "target_annotations", "epic_annotations"):
+        for key in ("root", "target_annotations", "epic_annotations", "segmentation_manifest"):
             if source[key] is not None:
                 source[key] = os.fspath(source[key])
     return {
@@ -78,6 +85,7 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
             "max_grad_norm": settings.max_grad_norm,
             "batch_size": config.loader.batch_size,
             "anticipation": asdict(config.anticipation),
+            "segmentation": asdict(config.segmentation),
             "evaluation": asdict(config.evaluation),
         },
     }
@@ -86,14 +94,34 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
 def _comparable_contract(contract):
     sources = {}
     for name, source in contract.get("source_data", {}).items():
-        source = {"epic_use_visor_train_only": False, **source}
+        source = {
+            "epic_use_visor_train_only": False,
+            "segmentation_manifest": None,
+            "supervise_segmentation": None,
+            **source,
+        }
         root = source.get("root")
         if source.get("source") in {"visor", "epic_visor"} and root is not None:
             mapping = Path(root).expanduser() / "frame_mapping.json"
             if mapping.is_file():
                 source = {**source, "root": str(mapping.resolve().parent)}
         sources[name] = source
-    return {**contract, "source_data": sources}
+    comparable = {**contract, "source_data": sources}
+    if "optimization_protocol" in contract:
+        comparable["optimization_protocol"] = {
+            "segmentation": asdict(ActionSegmentationConfig()),
+            **contract["optimization_protocol"],
+        }
+        anticipation = comparable["optimization_protocol"].get("anticipation")
+        if anticipation is not None:
+            legacy_weight = (
+                0.0 if anticipation.get("predict_nouns") else AnticipationConfig().action_weight
+            )
+            comparable["optimization_protocol"]["anticipation"] = {
+                "action_weight": legacy_weight,
+                **anticipation,
+            }
+    return comparable
 
 
 def _primary_score(result, source, targets):
@@ -106,6 +134,8 @@ def _primary_score(result, source, targets):
                 return metrics["future_action_top5_macro_recall"]
             return metrics["future_verb_top5_macro_recall"]
         return metrics["future_verb_accuracy_all"]
+    if segmentation_supervised(source):
+        return metrics["action_segmentation_f1_at_50"]
     if source.data.source == "egoexo_relations" and (
         source.data.paired_windows or uses_memory(source)
     ):
@@ -127,7 +157,7 @@ def train(
     if settings.backbone_warmup_epochs is not None and settings.backbone_warmup_epochs < 0:
         raise ValueError("backbone_warmup_epochs must be nonnegative.")
     torch.manual_seed(settings.seed)
-    device = _device(config)
+    device = _device(config, training=True)
 
     configs = data_sources(config)
     primary = config.selection_source or next(iter(configs))
@@ -200,6 +230,7 @@ def train(
             targets[name],
             uses_memory(source),
             source.data.source == "hoi4d" and architecture.geometry.use_registered_depth,
+            segmentation_supervised(source),
         )
         for name, source in configs.items()
     }
@@ -247,6 +278,7 @@ def train(
             device,
             anticipation_config=config.anticipation,
             memory_config=architecture.memory if architecture.memory.enabled else None,
+            segmentation_config=config.segmentation,
         )
         history.append(result)
         optimizer_steps += result.optimizer_steps
@@ -258,6 +290,7 @@ def train(
                 device,
                 anticipation_targets=targets[name],
                 use_memory=training_sources[name].use_memory,
+                segment_actions=training_sources[name].segment_actions,
             )
             for name, loader in val_loaders.items()
         }
@@ -349,6 +382,9 @@ def _evaluate_split(config, split, model, checkpoint, source):
     )
     namespace = source_config.data.source if namespaced else None
     future_targets = anticipation_targets(source_config, architecture, namespace)
+    segment_actions = segmentation_supervised(source_config)
+    if segment_actions and not architecture.segmentation_labels:
+        raise ValueError("This model has no action segmentation vocabulary.")
     loader = build_dataloader(source_config, split=split)
     device = _device(config)
     model.to(device)
@@ -364,6 +400,7 @@ def _evaluate_split(config, split, model, checkpoint, source):
         path,
         anticipation_targets=future_targets,
         use_memory=uses_memory(source_config),
+        segment_actions=segment_actions,
     )
 
 

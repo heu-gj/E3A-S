@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "e3a"
-version = "1.0.0"
+version = "1.1.0"
 description = "Entity-grounded 3D action anticipation"
 requires-python = ">=3.10"
 dependencies = [
