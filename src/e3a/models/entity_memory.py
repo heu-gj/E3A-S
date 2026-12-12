@@ -133,12 +133,22 @@ class EntityMemoryUpdate(nn.Module):
         time: Tensor,
         novel: Tensor,
         queries: Tensor,
+        base_assignment: Tensor | None = None,
     ) -> tuple[EntityMemory, Tensor, Tensor, Tensor]:
         memory = self._retire(memory, queries, time, novel)
         vacant = memory.ids == 0
         history = memory.identity.float() @ patches.transpose(1, 2)
         support = memory.presence.unsqueeze(-1)
-        logits = torch.cat((6 * (appearance + support * history), background), dim=1)
+        if base_assignment is None:
+            logits = torch.cat((6 * (appearance + support * history), background), dim=1)
+        else:
+            expected = (entities.shape[0], entities.shape[1] + 1, patches.shape[1])
+            if tuple(base_assignment.shape) != expected:
+                raise ValueError(
+                    f"Shared assignment must have shape {expected}, got {tuple(base_assignment.shape)}."
+                )
+            foreground = base_assignment[:, :-1] + 2 * appearance + 2 * support * history
+            logits = torch.cat((foreground, base_assignment[:, -1:]), dim=1)
         assignments = logits.softmax(dim=1)
         foreground = assignments[:, :-1]
         confidence = visibility.sigmoid() * foreground.amax(dim=-1) * novel[:, None]
@@ -202,10 +212,31 @@ class EntityMemoryUpdate(nn.Module):
         timestamps: Tensor,
         *,
         initial_queries: Tensor | None = None,
+        assignment_logits: Tensor | None = None,
+        patch_grid: tuple[int, int] | None = None,
     ) -> tuple[EntityMemory, dict[str, Tensor]]:
         initial_queries = entities[:, 0] if initial_queries is None else initial_queries
         memory = self.prepare(memory, initial_queries, timestamps)
         prior_ids = memory.ids
+        base_assignments = None
+        if assignment_logits is not None:
+            if assignment_logits.ndim != 5 or assignment_logits.shape[:3] != (
+                entities.shape[0], entities.shape[1], entities.shape[2] + 1
+            ):
+                raise ValueError("Shared assignment logits must be [B,T,K+1,H,W].")
+            if patch_grid is None or len(patch_grid) != 2 or min(patch_grid) < 1:
+                raise ValueError("A positive patch_grid is required with shared assignment logits.")
+            if patch_grid[0] * patch_grid[1] != patches.shape[2]:
+                raise ValueError("patch_grid must match the VGGT patch-token count.")
+            resized = F.interpolate(
+                assignment_logits.flatten(0, 1).float(),
+                size=patch_grid,
+                mode="bilinear",
+                align_corners=False,
+            )
+            base_assignments = resized.flatten(2).unflatten(0, entities.shape[:2])
+        elif patch_grid is not None:
+            raise ValueError("patch_grid is only valid with shared assignment logits.")
         queries = F.normalize(self.query(entities).float(), dim=-1)
         appearance = torch.einsum("btkd,btpd->btkp", queries, patches)
         background = self.background(patches.to(self.background.weight.dtype)).transpose(-1, -2)
@@ -222,6 +253,7 @@ class EntityMemoryUpdate(nn.Module):
                 timestamps[:, frame],
                 novel[:, frame],
                 initial_queries,
+                base_assignments[:, frame] if base_assignments is not None else None,
             )
             observations.append(observed)
             frame_ids.append(memory.ids.masked_fill(~novel[:, frame, None], 0))
