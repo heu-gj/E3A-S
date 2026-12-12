@@ -41,3 +41,17 @@ def test_entity_head_seeds_queries_and_decodes_competitive_refined_masks():
     assert head.background_projection.weight.grad.abs().sum() > 0
     assert head.refine_half.output.weight.grad is not None
     assert head.refine_full.output.weight.grad is not None
+
+
+def test_spatial_proposals_do_not_overwrite_persistent_slots():
+    torch.manual_seed(11)
+    head = EntityHead(entity_dim=8, pixel_dim=6, num_queries=3)
+    entities = torch.randn(1, 2, 3, 8)
+    dense = torch.randn(1, 2, 6, 8, 12)
+    slot_mask = torch.tensor([[False, True, False]])
+
+    seeded, _ = head.seed_entities(entities, dense, slot_mask=slot_mask)
+
+    torch.testing.assert_close(seeded[:, :, 0], entities[:, :, 0])
+    torch.testing.assert_close(seeded[:, :, 2], entities[:, :, 2])
+    assert not torch.equal(seeded[:, :, 1], entities[:, :, 1])
