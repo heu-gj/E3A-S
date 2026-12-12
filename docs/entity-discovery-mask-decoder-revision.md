@@ -18,9 +18,9 @@ patch assignment share the same entity/background logits.
    background logit is appended and the K+1 logits are normalized together.
    Foreground masks therefore compete for each pixel instead of being
    independently thresholded sigmoid maps.
-4. Shared assignment logits are refined at half and full image resolution
+5. Shared assignment logits are refined at half and full image resolution
    using RGB-guided residual convolution blocks.
-5. When episode memory is enabled, the coarse assignment logits are resized
+6. When episode memory is enabled, the coarse assignment logits are resized
    to the VGGT patch grid. Memory adds current appearance and historical
    identity evidence to these same logits before patch ownership and identity
    updates. It no longer starts from a separate foreground/background
