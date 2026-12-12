@@ -1,6 +1,6 @@
+import warnings
 from dataclasses import asdict, replace
 from pathlib import Path
-import warnings
 
 import torch
 
