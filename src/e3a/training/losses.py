@@ -78,7 +78,7 @@ def compute_entity_loss(
     visibility_logits = predictions["visibility_logits"].float()
     zero = visibility_logits.sum() * 0
     sums = {field.name: zero for field in fields(weights) if field.name != "contact"}
-    matched_count = visibility_count = 0
+    matched_count = visibility_count = proposal_count = 0
     future_sums: dict[str, Tensor] = {}
     future_counts: dict[str, int] = {}
     reservations = []
@@ -101,6 +101,29 @@ def compute_entity_loss(
             visibility.device,
             frame_valid=new_frames[index] if new_frames is not None else None,
         )
+        if "proposal_logits" in predictions:
+            proposal = predictions["proposal_logits"][index].float()
+            foreground = targets.masks.any(dim=1) & targets.pixel_valid
+            proposal_size = proposal.shape[-2:]
+            positive = F.adaptive_max_pool2d(
+                foreground.float().unsqueeze(1), proposal_size
+            ).squeeze(1) > 0
+            background_fraction = F.adaptive_avg_pool2d(
+                (targets.pixel_valid & ~foreground).float().unsqueeze(1), proposal_size
+            ).squeeze(1)
+            known_background = targets.background_annotated[:, None, None] & (
+                background_fraction >= 1 - 1e-6
+            )
+            known_proposals = positive | known_background
+            if known_proposals.any():
+                proposal_targets = positive.to(proposal)
+                proposal_loss = F.binary_cross_entropy_with_logits(
+                    proposal, proposal_targets, reduction="none"
+                )
+                sums["proposal_bce"] = sums["proposal_bce"] + proposal_loss.masked_select(
+                    known_proposals
+                ).sum()
+                proposal_count += int(known_proposals.sum())
         clip = {
             name: predictions[name][index]
             for name in ("mask_logits", "boxes_cxcywh", "visibility_logits")
@@ -278,9 +301,18 @@ def compute_entity_loss(
         )
 
     components = {
-        name: value / max(1, visibility_count if name == "visibility" else matched_count)
+        name: value
+        / max(
+            1,
+            visibility_count
+            if name == "visibility"
+            else proposal_count
+            if name == "proposal_bce"
+            else matched_count,
+        )
         for name, value in sums.items()
     }
+    future_counts["proposal_bce"] = proposal_count
     total = sum(getattr(weights, name) * value for name, value in components.items())
     for name, value in future_sums.items():
         components[name] = value / future_counts[name]
