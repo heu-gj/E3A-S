@@ -152,16 +152,17 @@ class EntityMetrics:
         precision = (
             self.mask_matches / self.detected_predictions
             if self.detected_predictions
+            else 0.0
+            if count
             else None
         )
         recall = self.mask_matches / count if count else None
-        f1 = (
-            2 * precision * recall / (precision + recall)
-            if precision is not None and recall is not None and precision + recall
-            else 0.0
-            if precision is not None and recall is not None
-            else None
-        )
+        if precision is None or recall is None:
+            f1 = None
+        elif precision + recall:
+            f1 = 2 * precision * recall / (precision + recall)
+        else:
+            f1 = 0.0
         return {
             "visible_targets": count,
             "detected_predictions": self.detected_predictions,
