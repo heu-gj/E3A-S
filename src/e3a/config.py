@@ -124,6 +124,7 @@ class EntityLossConfig:
     box_giou: float = 2.0
     visibility: float = 1.0
     contact: float = 1.0
+    proposal_bce: float = 0.5
 
 
 @dataclass
