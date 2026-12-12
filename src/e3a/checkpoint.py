@@ -39,7 +39,6 @@ def checkpoint_model_config(config: ModelConfig, saved: dict) -> ModelConfig:
     return architecture
 
 
-
 _LEGACY_ENTITY_HEAD_PREFIXES = (
     "entity_head.background_projection.",
     "entity_head.proposal_score.",
