@@ -229,3 +229,23 @@ def test_entity_metrics_report_region_and_boundary_quality_for_perfect_masks():
     assert result["mask_dice"] == 1.0
     assert result["boundary_f"] == 1.0
     assert result["mask_quality_matches"] == 2
+
+
+
+def test_proposal_supervision_selects_one_center_per_labeled_instance():
+    annotations = _annotations([[1, 1], [1, 1]])
+    predictions = {
+        "mask_logits": torch.zeros(1, 1, 1, 2, 2, requires_grad=True),
+        "boxes_cxcywh": torch.full((1, 1, 1, 4), 0.5, requires_grad=True),
+        "visibility_logits": torch.zeros(1, 1, 1, requires_grad=True),
+        "proposal_logits": torch.zeros(1, 1, 2, 2, requires_grad=True),
+    }
+
+    loss = compute_entity_loss(
+        predictions, annotations, EntityLossConfig(proposal_bce=1.0)
+    )
+    assert loss.future_counts["proposal_bce"] == 4
+    loss.total.backward()
+    gradient = predictions["proposal_logits"].grad[0, 0]
+    assert (gradient < 0).sum() == 1
+    assert (gradient > 0).sum() == 3
