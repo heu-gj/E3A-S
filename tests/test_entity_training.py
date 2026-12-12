@@ -65,6 +65,9 @@ def test_evaluation_requires_a_detected_slot_and_counts_each_target_once():
     result = metrics.compute()
     assert result["visible_targets"] == 2
     assert result["mask_recall"] == result["box_recall"] == 0.5
+    assert result["mask_precision"] == 0.5
+    assert result["duplicate_predictions"] == 1
+    assert result["mask_duplicate_rate"] == 0.5
 
 
 class TinyEntityModel(nn.Module):
@@ -229,6 +232,10 @@ def test_entity_metrics_report_region_and_boundary_quality_for_perfect_masks():
     assert result["mask_dice"] == 1.0
     assert result["boundary_f"] == 1.0
     assert result["mask_quality_matches"] == 2
+    assert result["mask_precision"] == 1.0
+    assert result["mask_recall"] == 1.0
+    assert result["mask_f1"] == 1.0
+    assert result["duplicate_predictions"] == 0
 
 
 
