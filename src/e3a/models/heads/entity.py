@@ -51,11 +51,25 @@ class EntityHead(nn.Module):
         )
         self.mask_scale = entity_dim**-0.5
 
-    def seed_entities(self, entities: Tensor, dense_features: Tensor) -> tuple[Tensor, Tensor]:
-        """Add distinct high-objectness spatial seeds to the learned entity queries."""
-        batch, frames, channels, height, width = dense_features.shape
+    def seed_entities(
+        self,
+        entities: Tensor,
+        dense_features: Tensor,
+        *,
+        slot_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Seed vacant query slots from distinct high-scoring spatial locations."""
+        batch, frames, _, height, width = dense_features.shape
         if entities.shape[:3] != (batch, frames, self.num_queries):
             raise ValueError("Entity query shape does not match dense feature frames or slots.")
+        if slot_mask is None:
+            slot_mask = torch.ones(
+                batch, self.num_queries, dtype=torch.bool, device=entities.device
+            )
+        elif slot_mask.shape != (batch, self.num_queries):
+            raise ValueError("slot_mask must have shape [B,K].")
+        else:
+            slot_mask = slot_mask.to(device=entities.device, dtype=torch.bool)
 
         features = dense_features.flatten(0, 1)
         proposal_logits = self.proposal_score(features)
@@ -73,7 +87,16 @@ class EntityHead(nn.Module):
             1, indices[..., None].expand(-1, -1, proposal_features.shape[-1])
         )
         proposals = self.proposal_norm(proposals)
-        updates = F.pad(proposals, (0, 0, 0, self.num_queries - count))
+
+        seed_slots = slot_mask[:, None, :].expand(batch, frames, self.num_queries).flatten(0, 1)
+        slot_rank = seed_slots.long().cumsum(dim=-1) - 1
+        seed_valid = seed_slots & (slot_rank < count)
+        selected = proposals.gather(
+            1, slot_rank.clamp(min=0, max=count - 1)[..., None].expand(
+                -1, -1, proposals.shape[-1]
+            )
+        )
+        updates = selected * seed_valid[..., None].to(selected)
         seeded = entities.flatten(0, 1) + self.proposal_gate.tanh() * updates.to(entities)
         return seeded.reshape_as(entities), proposal_logits.reshape(batch, frames, height, width)
 
