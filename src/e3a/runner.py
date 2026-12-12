@@ -171,7 +171,7 @@ def train(
     checkpoint = load_checkpoint(resume_from) if resume_from is not None else None
     if checkpoint is not None and checkpoint.get("model_revision", 1) < 2:
         raise ValueError(
-            "Legacy checkpoints can be used for evaluation or weight initialization, but cannot "
+            "Legacy checkpoints can be evaluated, but cannot "
             "resume optimizer state after the entity proposal and mask decoder changes."
         )
     run_id = uuid4().hex
