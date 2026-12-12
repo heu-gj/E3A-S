@@ -251,7 +251,7 @@ def test_proposal_supervision_selects_one_center_per_labeled_instance():
     loss = compute_entity_loss(
         predictions, annotations, EntityLossConfig(proposal_bce=1.0)
     )
-    assert loss.future_counts["proposal_bce"] == 4
+    assert loss.future_counts["proposal_bce"] == 1
     loss.total.backward()
     gradient = predictions["proposal_logits"].grad[0, 0]
     assert (gradient < 0).sum() == 1
