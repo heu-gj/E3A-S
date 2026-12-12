@@ -47,9 +47,15 @@ The evaluator now reports:
 - `boundary_f`: one-pixel-tolerance boundary F-score over those same matches.
 - `mask_quality_matches`: number of matches contributing to the quality
   metrics.
+- `mask_precision` and `mask_f1`: detection precision and F1 using all
+  predicted visible slots and annotated visible targets.
+- `duplicate_predictions` and `mask_duplicate_rate`: unmatched predictions
+  that still overlap an annotated target above the configured IoU threshold.
 
-These are conditional mask-quality metrics, not AP. `mask_recall` remains the
-separate measure that penalizes missed visible targets.
+The matched-mask quality metrics are conditional on the IoU threshold, not AP.
+`mask_recall` penalizes missed visible targets, while precision counts false
+positive slots. Duplicate counts isolate redundant predictions that overlap a
+target already assigned to another slot.
 
 ## Checkpoint compatibility
 
