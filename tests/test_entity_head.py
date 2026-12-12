@@ -55,3 +55,17 @@ def test_spatial_proposals_do_not_overwrite_persistent_slots():
     torch.testing.assert_close(seeded[:, :, 0], entities[:, :, 0])
     torch.testing.assert_close(seeded[:, :, 2], entities[:, :, 2])
     assert not torch.equal(seeded[:, :, 1], entities[:, :, 1])
+
+
+def test_only_real_local_maxima_seed_available_slots():
+    head = EntityHead(entity_dim=4, pixel_dim=1, num_queries=3)
+    with torch.no_grad():
+        head.proposal_score.weight.fill_(1)
+        head.proposal_score.bias.zero_()
+    entities = torch.zeros(1, 1, 3, 4)
+    dense = torch.arange(8 * 8, dtype=torch.float32).reshape(1, 1, 1, 8, 8)
+
+    seeded, _ = head.seed_entities(entities, dense)
+
+    assert not torch.equal(seeded[:, :, 0], entities[:, :, 0])
+    torch.testing.assert_close(seeded[:, :, 1:], entities[:, :, 1:])
