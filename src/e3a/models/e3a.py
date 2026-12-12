@@ -243,6 +243,9 @@ class E3A(nn.Module):
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
         proposal_slots = memory.ids == 0 if memory_update is not None else None
+        if view_indices is not None:
+            # Keep synchronized ego/exo views on the same learned query slots.
+            proposal_slots = torch.zeros_like(entities[:, 0, :, 0], dtype=torch.bool)
         entities, proposal_logits = self.entity_head.seed_entities(
             entities, dense_features, slot_mask=proposal_slots
         )
