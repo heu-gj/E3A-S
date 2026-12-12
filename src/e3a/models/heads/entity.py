@@ -30,7 +30,7 @@ class MaskRefinementBlock(nn.Module):
 class EntityHead(nn.Module):
     """Discover spatial entity proposals and decode competitive, refined instance masks."""
 
-    def __init__(self, entity_dim: int, pixel_dim: int, num_queries: int) -> None:
+    def __init__(self, entity_dim: int, pixel_dim: int, num_queries: int = 16) -> None:
         super().__init__()
         if num_queries < 1:
             raise ValueError("num_queries must be positive.")
