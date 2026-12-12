@@ -28,8 +28,9 @@ patch assignment share the same entity/background logits.
 
 ## Supervision
 
-- `proposal_bce` supervises one center proposal per annotated instance.
-  Other cells inside annotated foreground regions are negatives for the
+- `proposal_bce` supervises one center proposal per annotated instance
+  with separately averaged positive-center and known-negative terms. Other
+  cells inside annotated foreground regions are negatives for the
   center-heatmap objective.
 - Unknown pixels are never treated as background.
 - Background proposal negatives are used only when the frame explicitly marks
