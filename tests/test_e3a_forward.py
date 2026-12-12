@@ -146,3 +146,31 @@ def test_stream_returns_only_current_frame_and_rolls_observations(monkeypatch):
         stream.step(image, 2)
     stream.reset()
     assert stream.step(image, 0).timestamp_sec.item() == 0
+
+
+
+def test_legacy_checkpoint_loads_only_with_new_head_keys_initialized(monkeypatch):
+    from e3a.checkpoint import load_model_state
+
+    monkeypatch.setattr(model_module, "VGGTOmegaBackbone", BackboneStub)
+    config = ModelConfig(num_entity_queries=3, entity_dim=8, entity_attention_heads=2)
+    source = E3A(config)
+    new_prefixes = (
+        "entity_head.background_projection.",
+        "entity_head.proposal_score.",
+        "entity_head.proposal_projection.",
+        "entity_head.proposal_norm.",
+        "entity_head.refine_half.",
+        "entity_head.refine_full.",
+        "entity_head.proposal_gate",
+    )
+    legacy_state = {
+        key: value
+        for key, value in source.state_dict().items()
+        if not any(key.startswith(prefix) for prefix in new_prefixes)
+    }
+    restored = E3A(config)
+    with pytest.warns(UserWarning, match="newly initialized"):
+        load_model_state(restored, {"model": legacy_state}, allow_legacy=True)
+    with pytest.raises(ValueError, match="cannot resume training"):
+        load_model_state(restored, {"model": legacy_state})
