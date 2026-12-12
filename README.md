@@ -121,3 +121,12 @@ Pass `memory=None` to start a new episode. Within an episode, keep the same batc
 Load `experiment=hoi4d_geometry_smoke` to run the two-window geometry path. `model.geometry.enabled=true` adds a layer-11 head for relative depth, camera and patch reliability. At layers 14 and 20, source patches with reliable geometry receive bounded spatial attention biases. The original camera and dense heads still run in the same forward. Geometry training uses late-head predictions as detached supervision. For data with verified RGB-D registration, `model.geometry.use_registered_depth=true` and `data.include_depth=true` also enable scale-relative sensor depth and matched entity center supervision.
 
 `entity_centers_3d`, `entity_center_valid` and `entity_center_variance` describe the visible surface in the first camera's coordinates for each window. With `model.geometry.align_windows=true`, a fixed number of probable background points from overlapping RGB frames anchor a robust Sim(3) fit. Coarse and dense fits are checked separately against held-out correspondences. A valid coarse fit enables the cross-window attention bias. Displacement and velocity require a valid dense fit and comparable depth-supported mask areas across observations. The ratio of the smaller area to the larger must reach `model.geometry.min_motion_mask_area_ratio` (default `0.8`). This filters large changes in visible support. The exported reference geometry follows consecutive successful alignments. When a dense fit fails, the new window starts a new reference while the identity memory continues. `geometry_reference_start_sec` identifies the active reference. Depth and displacement have model-relative scale.
+
+
+## Entity discovery and mask decoder revision
+
+The current development branch adds spatial proposal-center seeding, competitive
+entity/background pixel assignment, RGB-guided multi-scale mask refinement, and
+shared assignment evidence for persistent memory. See
+[the architecture and supervision note](docs/entity-discovery-mask-decoder-revision.md)
+for the exact behavior, checkpoint migration, metrics, and limitations.
