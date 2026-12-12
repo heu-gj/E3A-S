@@ -6,9 +6,9 @@ from torch.nn import functional as F
 class MaskRefinementBlock(nn.Module):
     """Refine competitive entity/background logits with RGB boundary cues."""
 
-    def __init__(self, num_classes: int, hidden_dim: int = 32) -> None:
+    def __init__(self, num_classes: int, hidden_dim: int = 16) -> None:
         super().__init__()
-        self.input = nn.Conv2d(num_classes + 3, hidden_dim, kernel_size=3, padding=1)
+        self.input = nn.Conv2d(num_classes + 3, hidden_dim, kernel_size=1)
         self.norm = nn.GroupNorm(4, hidden_dim)
         self.depthwise = nn.Conv2d(
             hidden_dim, hidden_dim, kernel_size=3, padding=1, groups=hidden_dim
