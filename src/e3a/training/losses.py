@@ -105,7 +105,7 @@ def compute_entity_loss(
             proposal = predictions["proposal_logits"][index].float()
             foreground = targets.masks.any(dim=1) & targets.pixel_valid
             proposal_size = proposal.shape[-2:]
-            positive = F.adaptive_max_pool2d(
+            foreground_cells = F.adaptive_max_pool2d(
                 foreground.float().unsqueeze(1), proposal_size
             ).squeeze(1) > 0
             background_fraction = F.adaptive_avg_pool2d(
@@ -114,9 +114,31 @@ def compute_entity_loss(
             known_background = targets.background_annotated[:, None, None] & (
                 background_fraction >= 1 - 1e-6
             )
-            known_proposals = positive | known_background
+
+            proposal_targets = torch.zeros_like(proposal)
+            if targets.masks.shape[1]:
+                small_masks = F.adaptive_avg_pool2d(
+                    targets.masks.float().flatten(0, 1).unsqueeze(1), proposal_size
+                ).squeeze(1).reshape(
+                    targets.masks.shape[0], targets.masks.shape[1], *proposal_size
+                )
+                mass = small_masks.sum(dim=(-2, -1))
+                ys = torch.arange(proposal_size[0], device=proposal.device, dtype=proposal.dtype)
+                xs = torch.arange(proposal_size[1], device=proposal.device, dtype=proposal.dtype)
+                center_y = (
+                    (small_masks.sum(dim=-1) * ys).sum(dim=-1) / mass.clamp_min(1e-6)
+                ).round().long().clamp(0, proposal_size[0] - 1)
+                center_x = (
+                    (small_masks.sum(dim=-2) * xs).sum(dim=-1) / mass.clamp_min(1e-6)
+                ).round().long().clamp(0, proposal_size[1] - 1)
+                center_valid = targets.visible & (mass > 0)
+                frame_ids, track_ids = center_valid.nonzero(as_tuple=True)
+                proposal_targets[
+                    frame_ids, center_y[frame_ids, track_ids], center_x[frame_ids, track_ids]
+                ] = 1
+
+            known_proposals = foreground_cells | known_background | proposal_targets.bool()
             if known_proposals.any():
-                proposal_targets = positive.to(proposal)
                 proposal_loss = F.binary_cross_entropy_with_logits(
                     proposal, proposal_targets, reduction="none"
                 )
