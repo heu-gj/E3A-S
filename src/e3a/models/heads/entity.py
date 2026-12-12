@@ -78,6 +78,7 @@ class EntityHead(nn.Module):
         local_maxima = proposal_logits >= (
             F.max_pool2d(proposal_logits, kernel_size=3, stride=1, padding=1) - 1e-6
         )
+        peak_counts = local_maxima.flatten(1).sum(dim=-1)
         candidate_scores = proposal_logits.flatten(1).masked_fill(
             ~local_maxima.flatten(1), -torch.inf
         )
@@ -92,7 +93,7 @@ class EntityHead(nn.Module):
 
         seed_slots = slot_mask[:, None, :].expand(batch, frames, self.num_queries).flatten(0, 1)
         slot_rank = seed_slots.long().cumsum(dim=-1) - 1
-        seed_valid = seed_slots & (slot_rank < count)
+        seed_valid = seed_slots & (slot_rank < count) & (slot_rank < peak_counts[:, None])
         selected = proposals.gather(
             1, slot_rank.clamp(min=0, max=count - 1)[..., None].expand(
                 -1, -1, proposals.shape[-1]
