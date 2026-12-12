@@ -35,14 +35,14 @@ def _matched_pairs(overlap: Tensor, threshold: float) -> list[tuple[int, int]]:
 def _mask_boundary(mask: Tensor) -> Tensor:
     padded = F.pad(mask.float()[None, None], (1, 1, 1, 1), value=0)
     eroded = 1 - F.max_pool2d(1 - padded, kernel_size=3, stride=1)
-    eroded = eroded[..., 1:-1, 1:-1].squeeze(0).squeeze(0) > 0.5
+    eroded = eroded.squeeze(0).squeeze(0) > 0.5
     return mask & ~eroded
 
 
 def _dilate(mask: Tensor) -> Tensor:
     padded = F.pad(mask.float()[None, None], (1, 1, 1, 1), value=0)
     dilated = F.max_pool2d(padded, kernel_size=3, stride=1)
-    return dilated[..., 1:-1, 1:-1].squeeze(0).squeeze(0) > 0
+    return dilated.squeeze(0).squeeze(0) > 0
 
 
 def _boundary_f_score(prediction: Tensor, target: Tensor, valid: Tensor) -> Tensor:
