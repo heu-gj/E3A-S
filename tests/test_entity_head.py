@@ -1,0 +1,43 @@
+import torch
+
+from e3a.models.heads.entity import EntityHead
+
+
+def test_entity_head_seeds_queries_and_decodes_competitive_refined_masks():
+    torch.manual_seed(7)
+    head = EntityHead(entity_dim=8, pixel_dim=6, num_queries=3)
+    entities = torch.randn(2, 2, 3, 8, requires_grad=True)
+    dense = torch.randn(2, 2, 6, 8, 12, requires_grad=True)
+    rgb = torch.rand(2, 2, 3, 32, 48)
+
+    seeded, proposal_logits = head.seed_entities(entities, dense)
+    outputs = head(
+        seeded,
+        dense,
+        (32, 48),
+        rgb=rgb,
+        proposal_logits=proposal_logits,
+    )
+
+    assert seeded.shape == entities.shape
+    assert proposal_logits.shape == (2, 2, 8, 12)
+    assert outputs["proposal_logits"].shape == (2, 2, 8, 12)
+    assert outputs["mask_logits"].shape == (2, 2, 3, 32, 48)
+    assert outputs["entity_assignment_logits"].shape == (2, 2, 4, 8, 12)
+
+    assignment = outputs["entity_assignment_logits"].softmax(dim=2)
+    torch.testing.assert_close(assignment.sum(dim=2), torch.ones_like(assignment[:, :, 0]))
+    mask_probabilities = outputs["mask_logits"].sigmoid()
+    assert torch.all(mask_probabilities.sum(dim=2) <= 1 + 1e-5)
+
+    objective = outputs["mask_logits"].square().mean() + proposal_logits.square().mean()
+    objective.backward()
+    assert entities.grad is not None and entities.grad.abs().sum() > 0
+    assert head.proposal_score.weight.grad is not None
+    assert head.proposal_score.weight.grad.abs().sum() > 0
+    assert head.proposal_projection.weight.grad is not None
+    assert head.proposal_projection.weight.grad.abs().sum() > 0
+    assert head.background_projection.weight.grad is not None
+    assert head.background_projection.weight.grad.abs().sum() > 0
+    assert head.refine_half.output.weight.grad is not None
+    assert head.refine_full.output.weight.grad is not None
