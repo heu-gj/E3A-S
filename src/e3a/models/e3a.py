@@ -64,7 +64,7 @@ class E3A(nn.Module):
                 for layer in (14, 20)
             }
         )
-        self.entity_head = EntityHead(config.entity_dim, self.backbone.pixel_dim)
+        self.entity_head = EntityHead(config.entity_dim, self.backbone.pixel_dim, config.num_entity_queries)
         self.geometry_config = config.geometry
         geometry = self.geometry_config
         if geometry.align_windows and not (
@@ -240,8 +240,17 @@ class E3A(nn.Module):
 
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
+        entities, proposal_logits = self.entity_head.seed_entities(entities, dense_features)
         predictions["entity_tokens"] = entities
-        predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:]))
+        predictions.update(
+            self.entity_head(
+                entities,
+                dense_features,
+                rgb.shape[-2:],
+                rgb=rgb,
+                proposal_logits=proposal_logits,
+            )
+        )
         if memory_update is not None:
             if patches is None:
                 raise RuntimeError("Entity memory requires the VGGT-Ω layer 11 patch features.")
@@ -252,6 +261,11 @@ class E3A(nn.Module):
                 predictions["visibility_logits"],
                 timestamps,
                 initial_queries=initial_queries,
+                assignment_logits=predictions["entity_assignment_logits"],
+                patch_grid=(
+                    rgb.shape[-2] // getattr(self.backbone, "patch_size", 16),
+                    rgb.shape[-1] // getattr(self.backbone, "patch_size", 16),
+                ),
             )
             predictions.update(diagnostics)
         if geometry.enabled:
