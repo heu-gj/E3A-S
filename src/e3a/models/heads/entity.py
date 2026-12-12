@@ -110,7 +110,9 @@ class EntityHead(nn.Module):
             )
         else:
             if rgb.shape[:3] != (batch, frames, 3) or tuple(rgb.shape[-2:]) != tuple(image_size):
-                raise ValueError("RGB must match the entity batch, frames, channels, and image size.")
+                raise ValueError(
+                    "RGB must match the entity batch, frames, channels, and image size."
+                )
             image = rgb.flatten(0, 1).to(dtype=assignment_logits.dtype)
             half_size = (max(1, image_size[0] // 2), max(1, image_size[1] // 2))
             half = F.interpolate(
