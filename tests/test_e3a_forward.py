@@ -127,6 +127,7 @@ def test_synchronized_views_share_slots_and_require_matching_timestamps(monkeypa
     views = torch.tensor([[0, 1, 0, 1]])
     outputs, memory = model(rgb, times, view_indices=views)
     assert outputs["mask_logits"].shape[:3] == (1, 4, 3)
+    torch.testing.assert_close(outputs["entity_tokens"][:, ::2], outputs["entity_tokens"][:, 1::2])
     assert memory is None
     with pytest.raises(ValueError, match="alternating ego/exo"):
         model(rgb, times, view_indices=views.flip(dims=(1,)))
