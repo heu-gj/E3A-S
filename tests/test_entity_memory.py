@@ -156,3 +156,32 @@ def test_later_matching_reserves_an_absent_earlier_track_slot():
     )
     assert slots.tolist() == [1]
     assert tracks.tolist() == [0]
+
+
+
+def test_memory_consumes_the_mask_heads_shared_entity_pixel_assignment():
+    module = _memory_module()
+    queries = torch.eye(2).unsqueeze(0)
+    entities = queries.unsqueeze(1)
+    patches = torch.tensor([[[[1.0, 0.0], [0.0, 1.0]]]])
+    visibility = torch.full((1, 1, 2), 10.0)
+    timestamps = torch.tensor([[0.0]])
+    assignment = torch.tensor(
+        [[[[[10.0, -10.0]], [[-10.0, -10.0]], [[-10.0, 10.0]]]]]
+    )
+
+    memory, diagnostics = module.commit(
+        module.initial(queries, timestamps),
+        entities,
+        patches,
+        visibility,
+        timestamps,
+        assignment_logits=assignment,
+        patch_grid=(1, 2),
+    )
+
+    assert memory.ids.tolist() == [[1, 0]]
+    patch_logits = diagnostics["entity_patch_logits"]
+    assert patch_logits.shape == (1, 1, 3, 2)
+    assert patch_logits[0, 0, 0, 0] > patch_logits[0, 0, -1, 0]
+    assert patch_logits[0, 0, -1, 1] > patch_logits[0, 0, 0, 1]
