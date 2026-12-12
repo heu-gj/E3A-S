@@ -64,7 +64,9 @@ class E3A(nn.Module):
                 for layer in (14, 20)
             }
         )
-        self.entity_head = EntityHead(config.entity_dim, self.backbone.pixel_dim, config.num_entity_queries)
+        self.entity_head = EntityHead(
+            config.entity_dim, self.backbone.pixel_dim, config.num_entity_queries
+        )
         self.geometry_config = config.geometry
         geometry = self.geometry_config
         if geometry.align_windows and not (
