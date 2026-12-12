@@ -242,7 +242,10 @@ class E3A(nn.Module):
 
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
-        entities, proposal_logits = self.entity_head.seed_entities(entities, dense_features)
+        proposal_slots = memory.ids == 0 if memory_update is not None else None
+        entities, proposal_logits = self.entity_head.seed_entities(
+            entities, dense_features, slot_mask=proposal_slots
+        )
         predictions["entity_tokens"] = entities
         predictions.update(
             self.entity_head(
