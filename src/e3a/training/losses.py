@@ -142,10 +142,20 @@ def compute_entity_loss(
                 proposal_loss = F.binary_cross_entropy_with_logits(
                     proposal, proposal_targets, reduction="none"
                 )
-                sums["proposal_bce"] = sums["proposal_bce"] + proposal_loss.masked_select(
-                    known_proposals
-                ).sum()
-                proposal_count += int(known_proposals.sum())
+                positive_cells = known_proposals & proposal_targets.bool()
+                negative_cells = known_proposals & ~proposal_targets.bool()
+                positive_loss = (
+                    proposal_loss.masked_select(positive_cells).mean()
+                    if positive_cells.any()
+                    else proposal.sum() * 0
+                )
+                negative_loss = (
+                    proposal_loss.masked_select(negative_cells).mean()
+                    if negative_cells.any()
+                    else proposal.sum() * 0
+                )
+                sums["proposal_bce"] = sums["proposal_bce"] + positive_loss + negative_loss
+                proposal_count += 1
         clip = {
             name: predictions[name][index]
             for name in ("mask_logits", "boxes_cxcywh", "visibility_logits")
