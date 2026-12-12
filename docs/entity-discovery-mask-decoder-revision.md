@@ -11,7 +11,10 @@ patch assignment share the same entity/background logits.
    learned Entity Queries. The number of slots remains fixed by
    `model.num_entity_queries`; this is spatially guided slot initialization,
    not unbounded object creation.
-3. Each Entity Query is matched against dense pixel features. A learned
+3. Spatial seeds are added only to vacant persistent-memory slots. Existing
+   identity-bearing slots are left intact. Synchronized ego/exo windows skip
+   per-view spatial seeding so both views retain the same learned query slots.
+4. Each Entity Query is matched against dense pixel features. A learned
    background logit is appended and the K+1 logits are normalized together.
    Foreground masks therefore compete for each pixel instead of being
    independently thresholded sigmoid maps.
