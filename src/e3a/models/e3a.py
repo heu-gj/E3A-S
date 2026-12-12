@@ -241,7 +241,7 @@ class E3A(nn.Module):
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
         predictions["entity_tokens"] = entities
-        predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:]))
+        predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:], rgb=rgb))
         if memory_update is not None:
             if patches is None:
                 raise RuntimeError("Entity memory requires the VGGT-Ω layer 11 patch features.")
