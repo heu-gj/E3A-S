@@ -9,7 +9,7 @@ import torch
 from omegaconf import OmegaConf
 
 from .artifacts import atomic_output
-from .checkpoint import checkpoint_model_config, load_checkpoint, model_metadata
+from .checkpoint import checkpoint_model_config, load_checkpoint, load_model_state, model_metadata
 from .config import ActionSegmentationConfig, AnticipationConfig, ModelConfig, RunConfig
 from .data import build_dataloader
 from .data.action_segmentation import segmentation_supervised
@@ -169,6 +169,11 @@ def train(
     contract = _training_contract(config, configs)
 
     checkpoint = load_checkpoint(resume_from) if resume_from is not None else None
+    if checkpoint is not None and checkpoint.get("model_revision", 1) < 2:
+        raise ValueError(
+            "Legacy checkpoints can be used for evaluation or weight initialization, but cannot "
+            "resume optimizer state after the entity proposal and mask decoder changes."
+        )
     run_id = uuid4().hex
     if checkpoint is not None:
         run_id = checkpoint.get("run_id", run_id)
@@ -208,7 +213,7 @@ def train(
             "The supplied model differs from the resolved architecture. Use build_model(config)."
         )
     if checkpoint is not None:
-        model.load_state_dict(checkpoint["model"], strict=True)
+        load_model_state(model, checkpoint)
     model.to(device)
     configure_backbone(model, settings, epoch=None)
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
@@ -310,6 +315,7 @@ def train(
             }
         )
         state = {
+            "model_revision": 2,
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
             "run_id": run_id,
@@ -366,7 +372,7 @@ def _evaluate_split(config, split, model, checkpoint, source):
         else:
             excluded = config.anticipation.excluded_actions
         model = E3A(architecture)
-        model.load_state_dict(saved["model"], strict=True)
+        load_model_state(model, saved, allow_legacy=True)
         del saved
     else:
         architecture = getattr(model, "config", architecture)
