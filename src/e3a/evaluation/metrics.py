@@ -95,7 +95,9 @@ def _count_matches(iou: Tensor, threshold: float) -> int:
 @dataclass
 class EntityMetrics:
     visible_targets: int = 0
+    detected_predictions: int = 0
     mask_matches: int = 0
+    duplicate_predictions: int = 0
     box_matches: int = 0
     matched_mask_iou_sum: float = 0.0
     matched_mask_dice_sum: float = 0.0
@@ -111,6 +113,7 @@ class EntityMetrics:
         threshold: float,
     ) -> None:
         self.visible_targets += int(targets.visible.sum())
+        self.detected_predictions += int(detected.sum())
         scored = targets.visible.any(dim=1) & detected.any(dim=1)
         for frame in scored.nonzero(as_tuple=True)[0].tolist():
             visible = targets.visible[frame]
@@ -120,6 +123,12 @@ class EntityMetrics:
             overlap = mask_iou(predicted, expected, valid)
             pairs = _matched_pairs(overlap, threshold)
             self.mask_matches += len(pairs)
+            matched_rows = {row for row, _ in pairs}
+            eligible = overlap >= threshold
+            self.duplicate_predictions += sum(
+                bool(eligible[row].any()) and row not in matched_rows
+                for row in range(eligible.shape[0])
+            )
             for row, col in pairs:
                 predicted_mask = predicted[row] & valid
                 target_mask = expected[col] & valid
@@ -140,11 +149,31 @@ class EntityMetrics:
     def compute(self) -> dict[str, int | float | None]:
         count = self.visible_targets
         quality_count = self.quality_matches
+        precision = (
+            self.mask_matches / self.detected_predictions
+            if self.detected_predictions
+            else None
+        )
+        recall = self.mask_matches / count if count else None
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if precision is not None and recall is not None and precision + recall
+            else None
+        )
         return {
             "visible_targets": count,
+            "detected_predictions": self.detected_predictions,
             "mask_matches": self.mask_matches,
+            "duplicate_predictions": self.duplicate_predictions,
             "box_matches": self.box_matches,
-            "mask_recall": self.mask_matches / count if count else None,
+            "mask_precision": precision,
+            "mask_recall": recall,
+            "mask_f1": f1,
+            "mask_duplicate_rate": (
+                self.duplicate_predictions / self.detected_predictions
+                if self.detected_predictions
+                else None
+            ),
             "box_recall": self.box_matches / count if count else None,
             "mask_miou": self.matched_mask_iou_sum / quality_count if quality_count else None,
             "mask_dice": self.matched_mask_dice_sum / quality_count if quality_count else None,
