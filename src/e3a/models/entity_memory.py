@@ -145,7 +145,8 @@ class EntityMemoryUpdate(nn.Module):
             expected = (entities.shape[0], entities.shape[1] + 1, patches.shape[1])
             if tuple(base_assignment.shape) != expected:
                 raise ValueError(
-                    f"Shared assignment must have shape {expected}, got {tuple(base_assignment.shape)}."
+                    "Shared assignment must have shape "
+                    f"{expected}, got {tuple(base_assignment.shape)}."
                 )
             foreground = base_assignment[:, :-1] + 2 * appearance + 2 * support * history
             logits = torch.cat((foreground, base_assignment[:, -1:]), dim=1)
