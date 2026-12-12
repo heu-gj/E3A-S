@@ -39,6 +39,8 @@ class EntityHead(nn.Module):
         self.mask_embedding = nn.Linear(entity_dim, entity_dim)
         self.pixel_projection = nn.Conv2d(pixel_dim, entity_dim, kernel_size=1)
         self.background_projection = nn.Conv2d(entity_dim, 1, kernel_size=1)
+        nn.init.zeros_(self.background_projection.weight)
+        nn.init.zeros_(self.background_projection.bias)
         self.proposal_score = nn.Conv2d(pixel_dim, 1, kernel_size=1)
         self.proposal_projection = nn.Conv2d(pixel_dim, entity_dim, kernel_size=1)
         self.proposal_norm = nn.LayerNorm(entity_dim)
