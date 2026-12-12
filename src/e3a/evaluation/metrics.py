@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 import torch
 from scipy.optimize import linear_sum_assignment
 from torch import Tensor
+from torch.nn import functional as F
 from torchvision.ops import box_convert, box_iou
 
 from ..data.contact import contact_rows
@@ -15,6 +16,49 @@ def mask_iou(prediction: Tensor, target: Tensor, valid: Tensor) -> Tensor:
     intersection = prediction @ target.T
     union = prediction.sum(dim=1, keepdim=True) + target.sum(dim=1) - intersection
     return intersection / union.clamp_min(1)
+
+
+def _matched_pairs(overlap: Tensor, threshold: float) -> list[tuple[int, int]]:
+    if not overlap.numel():
+        return []
+    eligible = overlap >= threshold
+    penalty = float(min(overlap.shape) + 1)
+    cost = (~eligible).float() * penalty - overlap
+    rows, cols = linear_sum_assignment(cost.cpu().numpy())
+    return [
+        (int(row), int(col))
+        for row, col in zip(rows, cols, strict=True)
+        if bool(eligible[row, col])
+    ]
+
+
+def _mask_boundary(mask: Tensor) -> Tensor:
+    padded = F.pad(mask.float()[None, None], (1, 1, 1, 1), value=0)
+    eroded = 1 - F.max_pool2d(1 - padded, kernel_size=3, stride=1)
+    eroded = eroded[..., 1:-1, 1:-1].squeeze(0).squeeze(0) > 0.5
+    return mask & ~eroded
+
+
+def _dilate(mask: Tensor) -> Tensor:
+    padded = F.pad(mask.float()[None, None], (1, 1, 1, 1), value=0)
+    dilated = F.max_pool2d(padded, kernel_size=3, stride=1)
+    return dilated[..., 1:-1, 1:-1].squeeze(0).squeeze(0) > 0
+
+
+def _boundary_f_score(prediction: Tensor, target: Tensor, valid: Tensor) -> Tensor:
+    prediction = prediction & valid
+    target = target & valid
+    predicted_boundary = _mask_boundary(prediction) & valid
+    target_boundary = _mask_boundary(target) & valid
+    predicted_count = predicted_boundary.sum()
+    target_count = target_boundary.sum()
+    if not predicted_count and not target_count:
+        return prediction.new_tensor(1.0, dtype=torch.float32)
+    precision = (predicted_boundary & _dilate(target_boundary) & valid).sum().float()
+    precision = precision / predicted_count.clamp_min(1)
+    recall = (target_boundary & _dilate(predicted_boundary) & valid).sum().float()
+    recall = recall / target_count.clamp_min(1)
+    return 2 * precision * recall / (precision + recall).clamp_min(1e-8)
 
 
 def match_track_slots(
@@ -53,6 +97,10 @@ class EntityMetrics:
     visible_targets: int = 0
     mask_matches: int = 0
     box_matches: int = 0
+    matched_mask_iou_sum: float = 0.0
+    matched_mask_dice_sum: float = 0.0
+    boundary_f_sum: float = 0.0
+    quality_matches: int = 0
 
     def update(
         self,
@@ -66,12 +114,24 @@ class EntityMetrics:
         scored = targets.visible.any(dim=1) & detected.any(dim=1)
         for frame in scored.nonzero(as_tuple=True)[0].tolist():
             visible = targets.visible[frame]
-            overlap = mask_iou(
-                masks[frame, detected[frame]],
-                targets.masks[frame, visible],
-                targets.pixel_valid[frame],
-            )
-            self.mask_matches += _count_matches(overlap, threshold)
+            predicted = masks[frame, detected[frame]]
+            expected = targets.masks[frame, visible]
+            valid = targets.pixel_valid[frame]
+            overlap = mask_iou(predicted, expected, valid)
+            pairs = _matched_pairs(overlap, threshold)
+            self.mask_matches += len(pairs)
+            for row, col in pairs:
+                predicted_mask = predicted[row] & valid
+                target_mask = expected[col] & valid
+                intersection = (predicted_mask & target_mask).sum().float()
+                mass = predicted_mask.sum().float() + target_mask.sum().float()
+                dice = (2 * intersection + 1) / (mass + 1)
+                self.matched_mask_iou_sum += float(overlap[row, col])
+                self.matched_mask_dice_sum += float(dice)
+                self.boundary_f_sum += float(
+                    _boundary_f_score(predicted_mask, target_mask, valid)
+                )
+                self.quality_matches += 1
 
             pred_boxes = box_convert(boxes[frame, detected[frame]], "cxcywh", "xyxy").clamp(0, 1)
             gt_boxes = box_convert(targets.boxes_cxcywh[frame, visible], "cxcywh", "xyxy")
@@ -79,12 +139,17 @@ class EntityMetrics:
 
     def compute(self) -> dict[str, int | float | None]:
         count = self.visible_targets
+        quality_count = self.quality_matches
         return {
             "visible_targets": count,
             "mask_matches": self.mask_matches,
             "box_matches": self.box_matches,
             "mask_recall": self.mask_matches / count if count else None,
             "box_recall": self.box_matches / count if count else None,
+            "mask_miou": self.matched_mask_iou_sum / quality_count if quality_count else None,
+            "mask_dice": self.matched_mask_dice_sum / quality_count if quality_count else None,
+            "boundary_f": self.boundary_f_sum / quality_count if quality_count else None,
+            "mask_quality_matches": quality_count,
         }
 
 
