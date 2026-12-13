@@ -21,7 +21,9 @@ def uses_memory(config: RunConfig) -> bool:
 
 def build_dataset(config: RunConfig, split: str) -> Dataset:
     data = config.data
-    if data.root is None:
+    if data.epic_rgb_root is not None and data.source != "epic_visor":
+        raise ValueError("epic_rgb_root only applies to epic_visor.")
+    if data.root is None and data.epic_rgb_root is None:
         raise ValueError("Set config.data.root to the dataset directory.")
     if split not in {"train", "val", "test"}:
         raise ValueError(f"Unknown data split: {split!r}")

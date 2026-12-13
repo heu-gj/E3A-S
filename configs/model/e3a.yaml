@@ -7,6 +7,9 @@ write_scene_registers: true
 predict_contact: false
 action_labels: []
 anticipation_horizon_sec: 2.0
+forecast_layers: 0
+forecast_align_slots: false
+forecast_pair_motion: false
 memory:
   enabled: false
   birth_threshold: 0.35

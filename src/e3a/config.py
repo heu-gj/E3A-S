@@ -32,6 +32,8 @@ class DataConfig:
     supervise_actions: bool | None = None
     supervise_segmentation: bool | None = None
     segmentation_manifest: Path | None = None
+    epic_rgb_root: Path | None = None
+    epic_sample_period_sec: float = 0.5
 
 
 HOI4DConfig = DataConfig
@@ -95,6 +97,9 @@ class ModelConfig:
     anticipation_horizon_sec: float = 2.0
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     geometry: GeometryConfig = field(default_factory=GeometryConfig)
+    forecast_layers: int = 0
+    forecast_align_slots: bool = False
+    forecast_pair_motion: bool = False
 
 
 @dataclass

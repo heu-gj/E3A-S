@@ -23,14 +23,24 @@ class AnticipationHead(nn.Module):
         target_presence: Tensor | None = None,
         *,
         frame_valid: Tensor | None = None,
+        temporal_context: Tensor | None = None,
     ) -> dict[str, Tensor]:
         reliability = visibility_logits.sigmoid()
         scores = self.temporal_score(relations).squeeze(-1) + reliability.clamp_min(1e-6).log()
         if frame_valid is not None:
             scores = scores.masked_fill(~frame_valid, -torch.inf)
+            scores = scores.masked_fill(~frame_valid.any(dim=1, keepdim=True), 0)
             reliability = reliability.masked_fill(~frame_valid, 0)
         time_weights = scores.softmax(dim=1)
+        if frame_valid is not None:
+            time_weights = time_weights.masked_fill(~frame_valid, 0)
         entities = (relations * time_weights.unsqueeze(-1)).sum(dim=1)
+        if temporal_context is not None:
+            if frame_valid is not None:
+                temporal_context = temporal_context.masked_fill(
+                    ~frame_valid.any(dim=1)[..., None], 0
+                )
+            entities = entities + temporal_context
         presence = reliability.amax(dim=1)
         pooled = (entities * presence.unsqueeze(-1)).sum(dim=1)
         pooled = pooled / presence.sum(dim=1, keepdim=True).clamp_min(1e-6)

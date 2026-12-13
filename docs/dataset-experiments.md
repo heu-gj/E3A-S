@@ -5,6 +5,8 @@
 | `visor_masks` | 从解压目录读取稀疏 JPEG，载入同帧人工多边形 | 标注实例的 Mask Recall、Box Recall |
 | `epic_visor_verbs` | 从同一目录读取观察帧。`frame_mapping.json` 和 EPIC-100 官方 FPS 提供原视频时间，CSV 提供官方划分、动作开始时间和 `verb_class` | 本地稀疏子集的动词 Top-5 宏召回率、词表覆盖和平均截止点滞后 |
 | `epic_visor_actions` | 沿用相同的稀疏观察窗，额外使用 EPIC-100 CSV 的 `noun_class` | 本地动词、名词及动词–名词组合的 Top-5 宏召回率 |
+| `epic_visor_temporal` | 沿用 `epic_visor_actions` 的两帧稀疏采样，启用跨帧关联、三维相对运动和时序 Query | 在同一稀疏子集上比较动作 Top-5 宏召回率 |
+| `epic_rgb_anticipation` | 从原始帧率的 EPIC JPEG 采样 8 帧，可选配同帧 VISOR 标注 | 动作 Top-5 宏召回率、样本覆盖、实际截止滞后 |
 | `egoexo_identity` | Ego-Exo4D 对齐后的第一视角 RGB 与 Relations 实例 Mask，按同一 take 和相机中的 track ID 建立双窗 | 跨窗身份延续率、首窗身份匹配覆盖率、Mask Recall |
 
 ## EPIC-100 与 VISOR
@@ -24,6 +26,56 @@ VISOR 单独评估使用 VISOR 官方划分和图像自身帧号，人工 Mask �
 同一实验同时训练 `visor` 和 `epic_visor` 时，EPIC 训练只从 VISOR 的 train 图像目录取帧。这样可把本地与 EPIC 训练划分相交的 32 个 VISOR 验证视频排除在联合训练之外。独立的 EPIC 实验继续使用上面的 15,853 个训练片段。
 
 [VISOR 数据与标注](https://epic-kitchens.github.io/VISOR/site) · [EPIC-100 官方预判协议](https://github.com/epic-kitchens/epic-kitchens-100-annotations#action-anticipation-challenge)
+
+## 基于 VGGT-Ω 的时序动作预判
+
+已有稀疏 VISOR 数据时，先固定原来的两帧采样，比较基线和时序模型。在仓库根目录运行以下命令。将 `EPIC_ANNOTATIONS` 设为官方 CSV 目录，将 `VISOR_ROOT` 设为上述 VISOR 目录，将 `VGGT_OMEGA_CHECKPOINT` 设为预训练权重文件。两个配置默认都冻结主干，未指定权重时会冻结随机初始化的主干。
+
+```bash
+python tools/run.py train experiment=epic_visor_actions training.max_grad_norm=1.0
+python tools/run.py train experiment=epic_visor_temporal
+python tools/run.py val experiment=epic_visor_temporal --checkpoint outputs/epic_visor_temporal/best.pt
+```
+
+若已按原始帧率解压 EPIC RGB，将 `EPIC_RGB_ROOT` 指向含有 `P01/rgb_frames/P01_01/frame_0000000001.jpg` 或 `P01_01/frame_0000000001.jpg` 的目录。保留官方帧号，从 1 开始。此配置需要 `EPIC_ANNOTATIONS` 和 `EPIC_RGB_ROOT`。可选的 `VISOR_ROOT` 用于查询同帧掩码，未提供时只使用动作标签和几何自监督。图像须与原始视野一致，允许缩放，不能先裁剪。
+
+```bash
+python tools/run.py train experiment=epic_rgb_anticipation
+python tools/run.py val experiment=epic_rgb_anticipation --checkpoint outputs/epic_rgb_anticipation/best.pt
+```
+
+默认在动作开始前 1 秒截止，每隔 0.5 秒向前取一帧，共 8 帧。每个采样点使用不晚于该时刻的原始帧，时间按 `(帧号 - 1) / FPS` 计算。调整 `data.epic_sample_period_sec` 控制间隔，保留 `data.frame_stride=1`。历史不足、超出 `data.epic_lookback_sec` 或指定 JPEG 缺失的窗口会被跳过。只有 `frame_mapping.json` 精确映射到所选 EPIC 帧的 VISOR 多边形才参与监督，未匹配的像素不参与实体损失。
+
+### 先检查实际覆盖
+
+```python
+from e3a.config import load_config
+from e3a.data.loader import build_dataset
+
+config = load_config("configs", overrides=["experiment=epic_rgb_anticipation"])
+for split in ("train", "val"):
+    print(split, build_dataset(config, split).coverage)
+```
+
+`official_actions` 是官方划分的总数，`windows` 是可用样本数，`unique_rgb_windows` 按视频和完整帧号序列去重。`conflicting_rgb_windows` 统计同一组 RGB 对应不同动作标签的组数，组内协议截止点可能不同。`annotated_frame_occurrences` 统计实际匹配到标注的帧次，重复窗口分别计数。完整 RGB 模式额外记录 `missing_rgb_windows` 和 `insufficient_history`。验证输出的 `epic_dataset_*` 覆盖整个数据划分，`mean_epic_cutoff_lag_sec` 仅对已评估窗口取平均。
+
+### 模型与消融
+
+| 参数 | 作用 |
+| --- | --- |
+| `model.forecast_align_slots` | 用预测掩码池化 VGGT-Ω 稠密特征，以最后一帧的槽位为锚点，结合余弦相似度与可见性对历史槽位做软匹配。原始分割输出保持逐帧顺序。启用持久记忆时保留已有身份绑定。 |
+| `model.forecast_pair_motion` | 将实体间三维偏移、距离及接近速度注入预测特征。以窗口内有效中心到参考相机的距离中位数归一化，速度按真实秒差计算。跳过无效中心和没有明确匹配的历史中心。需要 `model.geometry.enabled=true` 和 `model.geometry.use_hints=true`。 |
+| `model.forecast_layers` | 大于 0 时，每个实体的可学习 Query 读取观测历史。输入含相对协议截止时刻的时间差和可见性。设为 0 可单独保留软匹配或运动特征。 |
+
+以下命令保持数据、几何辅助损失和训练设置一致，逐项加入模块。每次训练写入独立目录，保持相同的随机种子、轮数和验证样本。最后一组使用上面的 `epic_visor_temporal` 默认配置。
+
+```bash
+python tools/run.py train experiment=epic_visor_temporal model.forecast_layers=0 model.forecast_align_slots=false model.forecast_pair_motion=false output_dir=outputs/epic_geometry
+python tools/run.py train experiment=epic_visor_temporal model.forecast_layers=0 model.forecast_pair_motion=false output_dir=outputs/epic_align
+python tools/run.py train experiment=epic_visor_temporal model.forecast_pair_motion=false output_dir=outputs/epic_time
+```
+
+比较 `future_action_top5_macro_recall` 时同时报告可用样本数和词表覆盖率。稀疏与原帧采样对应的样本集合通常不同，评估采样收益时应另在共有的 `sample_id` 上比较。EPIC 的动词和名词标签无法确定唯一物理实例。软匹配可能把相似物体合并，也可能漏掉末帧被遮挡的物体。运动特征表示相对尺度，不能解释为米每秒。
 
 ## Ego-Exo4D
 

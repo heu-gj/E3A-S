@@ -26,6 +26,9 @@ def checkpoint_model_config(config: ModelConfig, saved: dict) -> ModelConfig:
         config,
         backbone_checkpoint=None,
         segmentation_labels=[],
+        forecast_layers=0,
+        forecast_align_slots=False,
+        forecast_pair_motion=False,
         memory=MemoryConfig(**saved.get("memory", {})),
         geometry=GeometryConfig(**saved.get("geometry", {})),
     )

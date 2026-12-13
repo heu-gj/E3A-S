@@ -21,6 +21,7 @@ from .heads import EntityHead
 from .heads.action_segmentation import ActionSegmentationHead
 from .heads.anticipation import AnticipationHead
 from .heads.coarse_geometry import CoarseGeometryHead
+from .heads.forecast_history import ForecastHistory
 from .heads.relation import EntityRelationHead
 
 
@@ -44,6 +45,17 @@ class E3A(nn.Module):
                 raise ValueError("Action and noun vocabularies require unique normalized labels.")
         if self.noun_labels and not self.action_labels:
             raise ValueError("Noun prediction requires an anticipation vocabulary.")
+        history = (
+            config.forecast_layers or config.forecast_align_slots or config.forecast_pair_motion
+        )
+        if config.forecast_layers < 0 or (history and not self.action_labels):
+            raise ValueError("Forecast history requires action labels and nonnegative layer count.")
+        if config.forecast_pair_motion and not (
+            config.geometry.enabled and config.geometry.use_hints
+        ):
+            raise ValueError(
+                "Forecast pair motion requires geometry.enabled and geometry.use_hints."
+            )
         self.anticipation_horizon_sec = config.anticipation_horizon_sec
         if not math.isfinite(self.anticipation_horizon_sec) or self.anticipation_horizon_sec <= 0:
             raise ValueError("anticipation_horizon_sec must be finite and positive.")
@@ -127,6 +139,17 @@ class E3A(nn.Module):
             if config.memory.enabled
             else None
         )
+        self.forecast_history = (
+            ForecastHistory(
+                config.entity_dim,
+                config.entity_attention_heads,
+                config.forecast_layers,
+                align_slots=config.forecast_align_slots,
+                motion=config.forecast_pair_motion,
+            )
+            if history
+            else None
+        )
 
     def forward(
         self,
@@ -135,6 +158,7 @@ class E3A(nn.Module):
         memory: EntityMemory | None = None,
         *,
         forecast_context: Tensor | None = None,
+        protocol_cutoff_sec: Tensor | None = None,
         use_memory: bool | None = None,
         view_indices: Tensor | None = None,
         segment_actions: bool = True,
@@ -165,6 +189,15 @@ class E3A(nn.Module):
         increasing = frame_times[:, 1:] > frame_times[:, :-1]
         if not (torch.isfinite(frame_times).all() & increasing.all()):
             raise ValueError("Observation times must be finite and strictly increasing.")
+        cutoff = frame_timestamps_sec[:, -1]
+        if protocol_cutoff_sec is not None:
+            protocol = protocol_cutoff_sec.to(device=cutoff.device)
+            if (
+                protocol.shape != cutoff.shape
+                or not (protocol.isfinite() & (protocol >= cutoff)).all()
+            ):
+                raise ValueError("Protocol cutoff must be finite and at or after the last frame.")
+            cutoff = protocol
 
         relative_time = frame_timestamps_sec - frame_timestamps_sec[:, -1:]
         time_embedding = self.time_projection(relative_time.to(self.entity_queries).unsqueeze(-1))
@@ -332,12 +365,24 @@ class E3A(nn.Module):
                 )
             if forecast_context is not None:
                 forecast_features = forecast_features + forecast_context[:, None, None]
+            visibility = predictions["visibility_logits"]
+            temporal_context = None
+            if self.forecast_history is not None and view_indices is None:
+                forecast_features, visibility, temporal_context = self.forecast_history(
+                    forecast_features,
+                    predictions,
+                    dense_features,
+                    timestamps,
+                    cutoff.to(device=timestamps.device),
+                    forecast_frames,
+                )
             predictions.update(
                 self.anticipation_head(
                     forecast_features,
-                    predictions["visibility_logits"],
+                    visibility,
                     target_presence,
                     frame_valid=forecast_frames,
+                    temporal_context=temporal_context,
                 )
             )
         return predictions, memory

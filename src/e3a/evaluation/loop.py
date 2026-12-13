@@ -376,7 +376,14 @@ def evaluate(
     if anticipation_targets is not None:
         metrics.update(future_stats.compute())
         if anticipation_targets.sparse_epic:
-            metrics["mean_sparse_cutoff_lag_sec"] = mean_cutoff_lag / windows if windows else None
+            dataset = getattr(loader, "dataset", None)
+            lag = mean_cutoff_lag / windows if windows else None
+            metrics["mean_epic_cutoff_lag_sec"] = lag
+            if not getattr(dataset, "dense_rgb", False):
+                metrics["mean_sparse_cutoff_lag_sec"] = lag
+            # Coverage describes the whole split, including when max_batches limits scoring.
+            for name, count in getattr(dataset, "coverage", {}).items():
+                metrics[f"epic_dataset_{name}"] = count
     if paired_episodes:
         metrics.update(
             paired_episodes=paired_episodes,

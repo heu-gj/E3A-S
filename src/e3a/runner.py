@@ -65,7 +65,13 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
         for name, source in sources.items()
     }
     for source in source_data.values():
-        for key in ("root", "target_annotations", "epic_annotations", "segmentation_manifest"):
+        for key in (
+            "root",
+            "target_annotations",
+            "epic_annotations",
+            "epic_rgb_root",
+            "segmentation_manifest",
+        ):
             if source[key] is not None:
                 source[key] = os.fspath(source[key])
     return {
@@ -95,6 +101,8 @@ def _comparable_contract(contract):
     sources = {}
     for name, source in contract.get("source_data", {}).items():
         source = {
+            "epic_rgb_root": None,
+            "epic_sample_period_sec": 0.5,
             "epic_use_visor_train_only": False,
             "segmentation_manifest": None,
             "supervise_segmentation": None,

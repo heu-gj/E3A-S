@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - epic_visor_temporal
+  - _self_
+
+data:
+  root: ${oc.env:VISOR_ROOT,null}
+  epic_annotations: ${oc.env:EPIC_ANNOTATIONS,null}
+  epic_rgb_root: ${oc.env:EPIC_RGB_ROOT}
+  frames_per_window: 8
+  epic_sample_period_sec: 0.5
+  epic_gap_sec: 1.0
+  epic_lookback_sec: 5.0
+output_dir: outputs/epic_rgb_anticipation

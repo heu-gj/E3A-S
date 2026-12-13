@@ -146,3 +146,38 @@ def test_stream_returns_only_current_frame_and_rolls_observations(monkeypatch):
         stream.step(image, 2)
     stream.reset()
     assert stream.step(image, 0).timestamp_sec.item() == 0
+
+
+def test_episode_passes_epic_cutoff_only_to_forecast_and_loads_legacy_weights(monkeypatch):
+    from e3a.checkpoint import checkpoint_model_config, model_metadata
+    from e3a.models.episode import forward_window
+
+    monkeypatch.setattr(model_module, "VGGTOmegaBackbone", BackboneStub)
+    config = ModelConfig(
+        num_entity_queries=3,
+        entity_dim=8,
+        entity_attention_heads=2,
+        action_labels=["0", "1"],
+        noun_labels=["0", "1"],
+    )
+    old = E3A(config)
+    metadata = {k: v for k, v in model_metadata(config).items() if not k.startswith("forecast_")}
+    upgraded = replace(config, forecast_align_slots=True, forecast_layers=1)
+    restored = E3A(checkpoint_model_config(upgraded, {"model_config": metadata}))
+    restored.load_state_dict(old.state_dict(), strict=True)
+    assert restored.forecast_history is None
+    model = E3A(upgraded)
+    window = {
+        "rgb": torch.rand(1, 3, 3, 16, 16),
+        "frame_timestamps_sec": torch.tensor([[0.0, 0.5, 1.0]], dtype=torch.float64),
+        "protocol_cutoff_sec": torch.tensor([1.5]),
+    }
+    predicted, _ = forward_window(model, window, "cpu")
+    current, _ = model(window["rgb"], window["frame_timestamps_sec"])
+    torch.testing.assert_close(predicted["mask_logits"], current["mask_logits"])
+    assert not torch.allclose(predicted["future_noun_logits"], current["future_noun_logits"])
+    window["protocol_cutoff_sec"] = torch.tensor([0.5])
+    with pytest.raises(ValueError, match="Protocol cutoff"):
+        forward_window(model, window, "cpu")
+    with pytest.raises(ValueError, match="pair motion"):
+        E3A(replace(upgraded, forecast_pair_motion=True))

@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - epic_visor_actions
+  - _self_
+
+model:
+  forecast_layers: 2
+  forecast_align_slots: true
+  forecast_pair_motion: true
+  geometry:
+    enabled: true
+    use_hints: true
+training:
+  freeze_backbone: true
+  max_grad_norm: 1.0
+output_dir: outputs/epic_visor_temporal

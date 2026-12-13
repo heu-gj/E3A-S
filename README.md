@@ -93,6 +93,8 @@ python tools/run.py test --checkpoint outputs/hoi4d_training_smoke/best.pt exper
 
 ## Train and evaluate future interactions
 
+For EPIC-100, [the experiment guide](docs/dataset-experiments.md#基于-vggt-ω-的时序动作预判) covers the optional mask-based slot alignment, 3D pair motion, and temporal forecast query. Use `experiment=epic_visor_temporal` on existing sparse VISOR data or `experiment=epic_rgb_anticipation` on extracted EPIC frames. Both configurations keep the original verb, noun and joint action metrics.
+
 Use `experiment=hoi4d_anticipation_smoke` to enable the relation and forecast heads through the same `train`, `val`, and `test` functions. The runner builds the verb vocabulary from the training recordings when `model.action_labels` is empty and stores the vocabulary, horizon and exclusions in the checkpoint. To construct `E3A` yourself before training, assign `config.model.action_labels = training_action_labels(config)` using `e3a.data.anticipation.training_action_labels`.
 
 The HOI4D protocol predicts the first eligible action onset strictly after the observation cutoff and within `model.anticipation_horizon_sec`. The prediction time is in seconds from the cutoff to the annotated action start. The default excludes `rest` and `stop`. Windows without a future event need full annotation coverage to contribute a negative event label. Unknown verbs still contribute event and timing supervision. The event, verb, target and onset losses have separate weights under `anticipation`.

@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+from PIL import Image
 from torch.utils.data import Dataset
 
 from ...config import DataConfig
@@ -41,6 +42,14 @@ def _csv(path: Path) -> list[dict]:
         return list(csv.DictReader(handle))
 
 
+def _epic_event(row, start):
+    if "verb_class" not in row:
+        return None
+    return ActionSegment(
+        row["verb_class"], start, _seconds(row["stop_timestamp"]), row.get("noun_class")
+    )
+
+
 def _epic_windows(rows, frames, count, stride, gap, lookback):
     times = [frame.timestamp for frame in frames]
     for row in rows:
@@ -49,14 +58,7 @@ def _epic_windows(rows, frames, count, stride, gap, lookback):
         begin = stop - 1 - (count - 1) * stride
         if begin < 0 or times[begin] < start - gap - lookback:
             continue
-        event = (
-            ActionSegment(
-                row["verb_class"], start, _seconds(row["stop_timestamp"]), row.get("noun_class")
-            )
-            if "verb_class" in row
-            else None
-        )
-        yield frames[begin:stop:stride], event, row["narration_id"], start - gap
+        yield frames[begin:stop:stride], _epic_event(row, start), row["narration_id"], start - gap
 
 
 def _labels(objects: list[dict], size: tuple[int, int], source: tuple[int, int]):
@@ -93,6 +95,78 @@ class _Frame:
     index: int
     timestamp: float
     path: Path
+    visor_image: Path | None
+
+
+def _visor_images(folder: Path, video: str, mapping: dict | None) -> dict[int, Path]:
+    images = {}
+    for image in sorted(folder.glob(f"{video}_frame_*.jpg")):
+        name = mapping.get(image.name) if mapping is not None else image.name
+        if name is not None and (index := _frame_index(name)) >= 1:
+            images.setdefault(index, image)
+    return images
+
+
+def _epic_rgb_folders(root: Path, videos) -> dict[str, Path]:
+    folders = {}
+    for video in videos:
+        participant = video.split("_", 1)[0]
+        for path in (root / participant / "rgb_frames" / video, root / video):
+            if path.is_dir():
+                folders[video] = path
+                break
+    return folders
+
+
+def _epic_rgb_windows(rows, folder, fps, config, visor_images, coverage):
+    """Sample one-based, full-rate EPIC frames on a backwards time grid."""
+    count = config.frames_per_window
+    period = config.epic_sample_period_sec
+    if count > 1 and period * fps < 1:
+        raise ValueError(f"epic_sample_period_sec is shorter than one frame at {fps} FPS.")
+    for row in rows:
+        start = _seconds(row["start_timestamp"])
+        cutoff = start - config.epic_gap_sec
+        if not math.isfinite(cutoff):
+            raise ValueError(f"Invalid EPIC start timestamp for {row['narration_id']}.")
+        frames = []
+        for lag in range(count):
+            target = cutoff - lag * period
+            # Round down. Never round a near-boundary prediction into the gap.
+            index = math.floor(target * fps) + 1
+            if (index - 1) / fps > target:
+                index -= 1
+            if frames:
+                index = min(index, frames[-1].index - 1)
+            timestamp = (index - 1) / fps
+            if index < 1 or timestamp < cutoff - config.epic_lookback_sec:
+                coverage["insufficient_history"] += 1
+                break
+            image = folder / f"frame_{index:010d}.jpg"
+            if not image.is_file():
+                coverage["missing_rgb_windows"] += 1
+                break
+            frames.append(_Frame(index, timestamp, image, visor_images.get(index)))
+        else:
+            yield frames[::-1], _epic_event(row, start), row["narration_id"], cutoff
+
+
+def _epic_coverage(windows):
+    groups = defaultdict(set)
+    labeled_frames = 0
+    for window in windows:
+        key = (window.video, tuple(frame.index for frame in window.frames))
+        event = window.event
+        groups[key].add((event.label, event.noun) if event else None)
+        labeled_frames += sum(
+            frame.visor_image is not None and frame.visor_image.name in window.objects
+            for frame in window.frames
+        )
+    return {
+        "annotated_frame_occurrences": labeled_frames,
+        "unique_rgb_windows": len(groups),
+        "conflicting_rgb_windows": sum(len(labels) > 1 for labels in groups.values()),
+    }
 
 
 @dataclass(frozen=True)
@@ -106,15 +180,16 @@ class _Observation:
 
 
 class VISORDataset(Dataset):
-    """Read extracted sparse RGB and manual masks, optionally using EPIC action windows."""
+    """Read VISOR frames or EPIC RGB windows with optional frame-matched VISOR masks."""
 
     def __init__(self, config: DataConfig, split: str, sequence_ids: list[str]) -> None:
         if config.epic_annotations is None:
             raise ValueError(
                 "Set data.epic_annotations to the EPIC-100 CSV directory for frame timing."
             )
-        root = Path(config.root).expanduser()
+        root = Path(config.root).expanduser() if config.root is not None else None
         epic_protocol = config.source == "epic_visor"
+        self.dense_rgb = config.epic_rgb_root is not None
         media_splits = (split,)
         if (
             epic_protocol
@@ -123,12 +198,14 @@ class VISORDataset(Dataset):
         ):
             media_splits = ("train", "val")
         video_folders = {}
+        if root is None:
+            media_splits = ()
         for media_split in media_splits:
             for video, path in _video_folders(root, media_split).items():
                 if video in video_folders:
                     raise ValueError(f"VISOR video {video} appears in multiple media splits.")
                 video_folders[video] = media_split, path
-        if not video_folders:
+        if not video_folders and not self.dense_rgb:
             raise FileNotFoundError(
                 f"No extracted VISOR RGB folders below {root}. Expected "
                 "GroundTruth-SparseAnnotations/rgb_frames/<split>/<participant>/<video>/*.jpg."
@@ -142,7 +219,7 @@ class VISORDataset(Dataset):
         fps = {row["video_id"]: float(row["fps"]) for row in _csv(epic / "EPIC_100_video_info.csv")}
         mapping = (
             json.loads((root / "frame_mapping.json").read_text(encoding="utf-8"))
-            if epic_protocol
+            if epic_protocol and root is not None
             else {}
         )
         actions = defaultdict(list)
@@ -151,16 +228,37 @@ class VISORDataset(Dataset):
                 math.isfinite(value) and value > 0
                 for value in (config.epic_gap_sec, config.epic_lookback_sec)
             ):
-                raise ValueError("The EPIC gap and sparse lookback must be positive and finite.")
+                raise ValueError("The EPIC gap and lookback must be positive and finite.")
             csv_split = {"val": "validation", "test": "test_timestamps"}.get(split, split)
             for row in _csv(epic / f"EPIC_100_{csv_split}.csv"):
                 actions[row["video_id"]].append(row)
             self.coverage["official_actions"] = sum(map(len, actions.values()))
-            selected = sequence_ids or sorted(video_folders.keys() & actions.keys())
+            available = video_folders.keys() & actions.keys()
+            if self.dense_rgb:
+                period = config.epic_sample_period_sec
+                if not math.isfinite(period) or period <= 0 or config.frame_stride != 1:
+                    raise ValueError("EPIC RGB needs a positive finite period and frame_stride=1.")
+                if (config.frames_per_window - 1) * period > config.epic_lookback_sec:
+                    raise ValueError("Increase epic_lookback_sec to fit the EPIC RGB time grid.")
+                rgb_root = Path(config.epic_rgb_root).expanduser()
+                rgb_folders = _epic_rgb_folders(rgb_root, actions)
+                if not rgb_folders:
+                    raise FileNotFoundError(f"No {split} EPIC RGB folders below {rgb_root}.")
+                available = set(rgb_folders)
+                if split == "train" and config.epic_use_visor_train_only:
+                    if root is None:
+                        raise ValueError("Set VISOR root for joint EPIC/VISOR training.")
+                    available.intersection_update(video_folders)
+                self.coverage.update(
+                    rgb_videos=len(rgb_folders), insufficient_history=0, missing_rgb_windows=0
+                )
+            selected = sequence_ids or sorted(available)
             if missing := set(selected) - actions.keys():
                 raise ValueError(
                     f"Videos outside the official EPIC {split} split: {sorted(missing)}"
                 )
+            if missing := set(selected) - available:
+                raise ValueError(f"Missing or excluded RGB for {split} videos: {sorted(missing)}")
             self.coverage["actions_on_selected_rgb_videos"] = sum(
                 len(actions[video]) for video in selected
             )
@@ -177,44 +275,50 @@ class VISORDataset(Dataset):
                 selected = [video for video in selected if video not in held_out]
 
         for video in selected:
-            if video not in video_folders:
+            if video not in video_folders and not self.dense_rgb:
                 raise ValueError(f"Extracted VISOR RGB missing for {split} video {video!r}.")
-            media_split, folder = video_folders[video]
+            media_split, folder = video_folders.get(video, (None, None))
             path = (
                 root / "GroundTruth-SparseAnnotations/annotations" / media_split / f"{video}.json"
+                if folder is not None
+                else None
             )
-            if not path.exists() and media_split != "test":
+            if not self.dense_rgb and not path.exists() and media_split != "test":
                 if sequence_ids:
                     raise FileNotFoundError(f"VISOR annotation missing for {video}: {path}")
                 continue
             rate = fps.get(video)
             if rate is None or not math.isfinite(rate) or rate <= 0:
                 raise ValueError(f"No valid FPS in EPIC-100 video metadata for {video!r}.")
-            indexed_frames = {}
-            video_mapping = mapping.get(video, {})
-            for image in sorted(folder.glob(f"{video}_frame_*.jpg")):
-                mapped = video_mapping.get(image.name)
-                if mapped is None and epic_protocol:
-                    continue
-                index = _frame_index(mapped or image.name)
-                if index >= 1:
-                    indexed_frames.setdefault(index, _Frame(index, (index - 1) / rate, image))
-            frames = sorted(indexed_frames.values(), key=lambda frame: frame.index)
-            if epic_protocol:
-                windows = _epic_windows(
-                    actions[video],
-                    frames,
-                    config.frames_per_window,
-                    config.frame_stride,
-                    config.epic_gap_sec,
-                    config.epic_lookback_sec,
+            images = (
+                _visor_images(folder, video, mapping.get(video, {}) if epic_protocol else None)
+                if folder is not None
+                else {}
+            )
+            if self.dense_rgb:
+                windows = _epic_rgb_windows(
+                    actions[video], rgb_folders[video], rate, config, images, self.coverage
                 )
             else:
-                span = (config.frames_per_window - 1) * config.frame_stride + 1
-                windows = (
-                    (frames[start : start + span : config.frame_stride], None, "", None)
-                    for start in range(0, len(frames) - span + 1, config.window_stride)
-                )
+                frames = [
+                    _Frame(index, (index - 1) / rate, image, image)
+                    for index, image in sorted(images.items())
+                ]
+                if epic_protocol:
+                    windows = _epic_windows(
+                        actions[video],
+                        frames,
+                        config.frames_per_window,
+                        config.frame_stride,
+                        config.epic_gap_sec,
+                        config.epic_lookback_sec,
+                    )
+                else:
+                    span = (config.frames_per_window - 1) * config.frame_stride + 1
+                    windows = (
+                        (frames[start : start + span : config.frame_stride], None, "", None)
+                        for start in range(0, len(frames) - span + 1, config.window_stride)
+                    )
             windows = list(windows)
             if not windows:
                 continue
@@ -223,7 +327,7 @@ class VISORDataset(Dataset):
                     row["image"]["name"]: row["annotations"]
                     for row in json.loads(path.read_text(encoding="utf-8"))["video_annotations"]
                 }
-                if path.exists()
+                if path is not None and path.exists()
                 else {}
             )
             for frames, event, uid, protocol_cutoff in windows:
@@ -241,6 +345,8 @@ class VISORDataset(Dataset):
         self.coverage.update(
             windows=len(self.windows), usable_videos=len({w.video for w in self.windows})
         )
+        if epic_protocol:
+            self.coverage.update(_epic_coverage(self.windows))
 
     def __len__(self) -> int:
         return len(self.windows)
@@ -252,18 +358,23 @@ class VISORDataset(Dataset):
         for frame in window.frames:
             image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
             if image is None:
-                raise OSError(f"Could not decode VISOR RGB: {frame.path}")
+                raise OSError(f"Could not decode RGB: {frame.path}")
             source = image.shape[:2]
             size = self.image_size or source
             if size != source:
                 image = cv2.resize(image, size[::-1], interpolation=cv2.INTER_AREA)
             rgbs.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-            objects = window.objects.get(frame.path.name)
+            annotation_image = frame.visor_image
+            objects = window.objects.get(annotation_image.name) if annotation_image else None
             available.append(objects is not None)
             if objects is None:
                 ids = semantic = np.full(size, -1, dtype=np.int32)
                 contacts.append(())
             else:
+                if self.dense_rgb:
+                    # Polygons use the VISOR image grid, which can differ from the EPIC JPEG.
+                    with Image.open(annotation_image) as annotated:
+                        source = (annotated.height, annotated.width)
                 ids, semantic = _labels(objects, size, source)
                 ids[ids > 0] += offset
                 contacts.append(tuple(_contacts(objects, offset)))
