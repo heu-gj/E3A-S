@@ -2,7 +2,7 @@
 
 Entity-grounded 3D action anticipation. E3A predicts scene geometry and per-frame entities in one forward, with optional persistent identity and future action heads. For the local HOI4D, VISOR, EPIC-100 and Ego-Exo4D workflows, see the [implementation roadmap](docs/implementation-roadmap.md) and [dataset experiments](docs/dataset-experiments.md).
 
-For 2 hand and 32 object queries with temporal attention and last-frame readout, see [the unified EPIC experiment](docs/unified-epic.md). The preset reads original MP4s or full-rate JPEGs.
+For 2 hand and 32 object queries with temporal attention and last-frame readout, see [the unified EPIC experiment](docs/unified-epic.md). The preset reads original MP4s or full-rate JPEGs. For two GPUs and required VISOR masks, follow the [EPIC + VISOR setup](docs/unified-epic.md#epic--visor-双卡训练) and run `bash tools/train_epic_visor.sh training.epochs=5`.
 
 Activate the `e3a` Conda environment and run `python -m pip install -e .` from the checkout. You can then read a real batch from a Python session or notebook using the same interpreter.
 

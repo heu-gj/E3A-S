@@ -107,6 +107,7 @@ class ModelConfig:
     forecast_layers: int = 0
     forecast_align_slots: bool = False
     forecast_pair_motion: bool = False
+    backbone_embed_dim: int = 1024
 
 
 @dataclass
@@ -142,6 +143,8 @@ class EntityLossConfig:
 @dataclass
 class TrainingConfig:
     epochs: int = 1
+    log_every: int = 0
+    require_visor_masks: bool = False
     learning_rate: float = 1e-4
     weight_decay: float = 0.01
     max_grad_norm: float | None = None

@@ -14,11 +14,12 @@ from .config import ActionSegmentationConfig, AnticipationConfig, ModelConfig, R
 from .data import build_dataloader
 from .data.action_segmentation import segmentation_supervised
 from .data.loader import uses_memory
+from .distributed import rank, world_size
 from .evaluation.loop import EvaluationResult, evaluate
 from .experiments import action_supervised, anticipation_targets, data_sources, resolve_model_config
 from .models import E3A
 from .training.backbone import configure_backbone
-from .training.loop import EpochResult, train_epoch
+from .training.loop import EpochResult, parallel_loss, train_epoch
 from .training.sources import SourceBatches, TrainingSource
 
 
@@ -75,6 +76,7 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
             if source[key] is not None:
                 source[key] = os.fspath(source[key])
     return {
+        "world_size": world_size(),
         "freeze_backbone": settings.freeze_backbone,
         "backbone_warmup_epochs": settings.backbone_warmup_epochs,
         "backbone_train_from_layer": settings.backbone_train_from_layer,
@@ -115,7 +117,7 @@ def _comparable_contract(contract):
             if mapping.is_file():
                 source = {**source, "root": str(mapping.resolve().parent)}
         sources[name] = source
-    comparable = {**contract, "source_data": sources}
+    comparable = {"world_size": 1, **contract, "source_data": sources}
     if "optimization_protocol" in contract:
         comparable["optimization_protocol"] = {
             "segmentation": asdict(ActionSegmentationConfig()),
@@ -164,6 +166,8 @@ def train(
 ) -> TrainingResult:
     """Optimize a single E3A over source-aware batches and save full architecture metadata."""
     settings = config.training
+    if settings.log_every < 0:
+        raise ValueError("training.log_every must be nonnegative.")
     if settings.epochs < 1:
         raise ValueError("training.epochs must be positive.")
     if settings.max_batches_per_epoch is not None and settings.max_batches_per_epoch < 1:
@@ -179,9 +183,24 @@ def train(
         name: build_dataloader(source, split="train") for name, source in configs.items()
     }
     architecture, namespaces = resolve_model_config(config, configs, train_loaders)
-    if architecture.num_hand_queries and all(
-        getattr(loader.dataset, "coverage", {}).get("annotated_frame_occurrences") == 0
-        for loader in train_loaders.values()
+    if settings.require_visor_masks and not any(
+        source.data.source == "epic_visor"
+        and getattr(train_loaders[name].dataset, "coverage", {}).get(
+            "annotated_frame_occurrences", 0
+        )
+        for name, source in configs.items()
+    ):
+        raise ValueError(
+            "No aligned training VISOR masks. Check VISOR_ROOT, frame_mapping.json, "
+            "annotation JSONs and extracted sparse JPEGs before running EPIC + VISOR."
+        )
+    if (
+        architecture.num_hand_queries
+        and rank() == 0
+        and all(
+            getattr(loader.dataset, "coverage", {}).get("annotated_frame_occurrences") == 0
+            for loader in train_loaders.values()
+        )
     ):
         warnings.warn(
             "No aligned VISOR masks in training. Action labels alone do not supervise "
@@ -194,6 +213,11 @@ def train(
     checkpoint = load_checkpoint(resume_from) if resume_from is not None else None
     run_id = uuid4().hex
     if checkpoint is not None:
+        previous_world = checkpoint.get("training_contract", {}).get("world_size", 1)
+        if previous_world != world_size():
+            raise ValueError(
+                f"Resume with the original world size {previous_world}, got {world_size()}."
+            )
         run_id = checkpoint.get("run_id", run_id)
         saved_architecture = checkpoint_model_config(architecture, checkpoint)
         if model_metadata(saved_architecture) != model_metadata(architecture):
@@ -284,15 +308,35 @@ def train(
     if settings.epochs <= completed:
         raise ValueError(f"training.epochs must exceed the {completed} completed epochs.")
 
-    with atomic_output(output_dir / "config.yaml") as pending:
-        OmegaConf.save(OmegaConf.structured(config), pending, resolve=True)
+    if rank() == 0:
+        with atomic_output(output_dir / "config.yaml") as pending:
+            OmegaConf.save(OmegaConf.structured(config), pending, resolve=True)
+        if settings.log_every:
+            print(
+                f"world_size={world_size()} batch_per_rank={config.loader.batch_size} "
+                f"global_batch={world_size() * config.loader.batch_size}",
+                flush=True,
+            )
+            for name, loader in train_loaders.items():
+                print(f"{name} train: {getattr(loader.dataset, 'coverage', {})}", flush=True)
 
     history = []
     validation = None
     validations = {}
+    parallel = None
     for epoch in range(completed + 1, settings.epochs + 1):
-        torch.manual_seed(settings.seed + epoch)
+        torch.manual_seed(settings.seed + epoch + rank())
+        for loader in train_loaders.values():
+            sampler = getattr(loader, "batch_sampler", None)
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+        if rank() == 0 and settings.log_every:
+            print(f"epoch={epoch}/{settings.epochs}", flush=True)
         configure_backbone(model, settings, epoch=epoch)
+        # The reducer captures the set of trainable parameters at construction.
+        if world_size() > 1 and (parallel is None or settings.backbone_warmup_epochs == epoch - 1):
+            parallel = None
+            parallel = parallel_loss(model, device)
         result = train_epoch(
             model,
             train_batches,
@@ -302,7 +346,17 @@ def train(
             anticipation_config=config.anticipation,
             memory_config=architecture.memory if architecture.memory.enabled else None,
             segmentation_config=config.segmentation,
+            parallel=parallel,
         )
+        if settings.require_visor_masks and not any(
+            counts.get("mask_dice") or counts.get("mask_bce")
+            for name, counts in result.source_loss_counts.items()
+            if configs[name].data.source == "epic_visor"
+        ):
+            raise ValueError(
+                "No supervised mask matches in this epoch. Check VISOR alignment or increase "
+                "training.max_batches_per_epoch."
+            )
         history.append(result)
         optimizer_steps += result.optimizer_steps
         validations = {
@@ -353,15 +407,27 @@ def train(
                     {source.data.source for source in configs.values() if action_supervised(source)}
                 ),
             }
-        with atomic_output(last_path) as pending:
-            torch.save(state, pending)
         if improved:
-            with atomic_output(best_path) as pending_best:
-                pending_best.unlink()
-                os.link(last_path, pending_best)
             best_checkpoint = best_path
-        with atomic_output(output_dir / "metrics.json") as pending:
-            pending.write_text(json.dumps(log, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        if rank() == 0:
+            with atomic_output(last_path) as pending:
+                torch.save(state, pending)
+            if improved:
+                with atomic_output(best_path) as pending_best:
+                    pending_best.unlink()
+                    os.link(last_path, pending_best)
+            with atomic_output(output_dir / "metrics.json") as pending:
+                pending.write_text(
+                    json.dumps(log, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+                )
+            if settings.log_every:
+                print(
+                    f"epoch={epoch} steps={optimizer_steps} validation_score={score} "
+                    f"last={last_path}",
+                    flush=True,
+                )
+        if world_size() > 1:
+            torch.distributed.barrier()
     return TrainingResult(
         last_path, best_checkpoint, tuple(history), validation, optimizer_steps, validations
     )

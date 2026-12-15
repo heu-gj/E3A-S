@@ -3,12 +3,13 @@ from typing import Literal
 from torch.utils.data import DataLoader, Dataset
 
 from ..config import RunConfig
+from ..distributed import world_size
 from .action_segmentation import hoi4d_segmentation_manifest, segmentation_supervised
 from .collate import collate_window_pairs, collate_windows
 from .datasets import HOI4DDataset
 from .datasets.egoexo import EgoExoRelationsDataset
 from .datasets.visor import VISORDataset
-from .windows import EpisodeBatchSampler, PairedWindows
+from .windows import EpisodeBatchSampler, PairedWindows, RankBatches
 
 
 def uses_memory(config: RunConfig) -> bool:
@@ -103,8 +104,8 @@ def build_dataloader(
     batch_size = config.loader.batch_size
     shuffle = split == "train"
     batching = {"batch_size": batch_size, "shuffle": shuffle}
+    include_short = paired and segmentation_supervised(config)
     if paired:
-        include_short = segmentation_supervised(config)
         dataset = PairedWindows(
             dataset,
             shared_context=config.data.paired_windows,
@@ -113,6 +114,21 @@ def build_dataloader(
         )
         if include_short:
             batching = {"batch_sampler": EpisodeBatchSampler(dataset, batch_size, shuffle=shuffle)}
+    # Segment metrics require complete recordings. Test export retains dataset order.
+    if world_size() > 1 and (shuffle or (split == "val" and not segmentation_supervised(config))):
+        batching = {
+            "batch_sampler": RankBatches(
+                dataset,
+                batch_size,
+                train=shuffle,
+                seed=config.training.seed,
+                episodes=paired and include_short,
+                limit=None if shuffle else config.evaluation.max_batches,
+            )
+        }
+    # Forking a worker after CUDA/NCCL initialization can deadlock in the decoder.
+    if config.loader.num_workers and world_size() > 1:
+        batching.update(multiprocessing_context="spawn", persistent_workers=shuffle)
     return DataLoader(
         dataset,
         num_workers=config.loader.num_workers,

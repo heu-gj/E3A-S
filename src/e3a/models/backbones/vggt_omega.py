@@ -22,7 +22,9 @@ class VGGTOmegaFeatures:
 class VGGTOmegaBackbone(nn.Module):
     """Run the original VGGT-Ω model and expose its geometry and cached tokens."""
 
-    def __init__(self, checkpoint: str | Path | None = None, *, autocast: bool = False) -> None:
+    def __init__(
+        self, checkpoint: str | Path | None = None, *, autocast: bool = False, embed_dim: int = 1024
+    ) -> None:
         super().__init__()
         try:
             from vggt_omega.models import VGGTOmega
@@ -38,7 +40,9 @@ class VGGTOmegaBackbone(nn.Module):
         weight_path = Path(checkpoint).expanduser() if checkpoint is not None else None
         if weight_path is not None and not weight_path.is_file():
             raise FileNotFoundError(f"VGGT-Ω checkpoint not found: {weight_path}")
-        self.model = VGGTOmega(autocast=autocast)
+        if embed_dim < 64 or embed_dim % 64:
+            raise ValueError("backbone_embed_dim must be a positive multiple of 64.")
+        self.model = VGGTOmega(autocast=autocast, embed_dim=embed_dim)
         if weight_path is not None:
             state_dict = torch.load(weight_path, map_location="cpu", weights_only=True)
             self.model.load_state_dict(state_dict, strict=True)

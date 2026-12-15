@@ -3,13 +3,16 @@ from dataclasses import dataclass, field
 from itertools import islice
 
 import torch
+from torch import distributed as dist
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from ..config import ActionSegmentationConfig, AnticipationConfig, MemoryConfig, TrainingConfig
 from ..data.action_segmentation import segmentation_targets
 from ..data.anticipation import AnticipationTargets
+from ..distributed import rank, world_size
 from ..models.episode import forecast_slot_valid, forward_window, remember_frame_ids
 from .backbone import configure_backbone_mode
 from .geometry import geometry_losses
@@ -40,8 +43,11 @@ def train_epoch(
     use_memory: bool | None = None,
     registered_depth: bool | None = None,
     segmentation_config: ActionSegmentationConfig | None = None,
+    parallel: DistributedDataParallel | None = None,
 ) -> EpochResult:
     model.train()
+    if parallel is None and world_size() > 1:
+        parallel = parallel_loss(model, device)
     geometry_config = getattr(model, "geometry_config", None)
     configure_backbone_mode(model)
 
@@ -102,99 +108,37 @@ def train_epoch(
         batches = (("default", source, batch) for batch in loader)
     for source_name, source, batch in islice(batches, config.max_batches_per_epoch):
         optimizer.zero_grad(set_to_none=True)
-        shared_context = getattr(getattr(source.loader, "dataset", None), "shared_context", False)
-        pair = isinstance(batch, (tuple, list))
-        windows = batch if pair else (batch,)
-        memory = None
-        earlier = None
-        frame_history = []
-        previous_cutoff = forecast_context = None
-        batch_sums = {}
-        batch_counts: dict[str, int] = {}
-        segment_actions = source.segment_actions and weights.get("action_segmentation", 0) > 0
-        for index, window in enumerate(windows):
-            predictions, memory = forward_window(
-                model,
-                window,
-                device,
-                memory=memory,
-                previous_cutoff=previous_cutoff,
-                forecast_context=forecast_context,
-                use_memory=source.use_memory,
-                segment_actions=segment_actions,
+        if parallel is not None:
+            parallel.module.anchor.grad = None
+            objective, batch_sums, batch_counts = parallel(
+                batch, source, config, device, weights, anticipation_config, memory_config
             )
-            previous_cutoff = window["cutoff_sec"] if pair else None
-            forecast_context = predictions.get("forecast_context") if shared_context else None
-            if segment_actions:
-                logits = predictions["action_segmentation_logits"]
-                labels = segmentation_targets(window, model.segmentation_labels).to(logits.device)
-                valid = (labels >= 0) & (labels < logits.shape[-1])
-                if "new_observation_frames" in predictions:
-                    valid &= predictions["new_observation_frames"]
-                count = int(valid.sum())
-                if count:
-                    name = "action_segmentation"
-                    value = F.cross_entropy(logits[valid].float(), labels[valid], reduction="sum")
-                    batch_sums[name] = batch_sums.get(name, 0.0) + value
-                    batch_counts[name] = batch_counts.get(name, 0) + count
-            events = (
-                source.targets(window)
-                if (source.targets is not None and index == len(windows) - 1)
-                else None
+        else:
+            batch_sums, batch_counts = _batch_losses(
+                model, batch, source, config, device, weights, anticipation_config, memory_config
             )
-            loss = compute_entity_loss(
-                predictions,
-                window["annotations"],
-                config.loss,
-                future_events=events,
-                future_config=anticipation_config,
-                earlier=earlier if memory_config is not None else None,
-                verb_indices=source.targets.valid_indices if source.targets is not None else None,
-                forecast_slots_valid=(
-                    forecast_slot_valid(window, predictions, frame_history, training=True)
-                    if events is not None
-                    and any(event and event.target_instance_id is not None for event in events)
-                    else None
-                ),
+            objective = sum(
+                weights[name] * value / batch_counts[name] for name, value in batch_sums.items()
             )
-            if source.targets is not None and index < len(windows) - 1:
-                remember_frame_ids(window, predictions, frame_history)
-            earlier = loss
-            if "coarse_depth" in predictions:
-                for name, (value, count) in geometry_losses(
-                    predictions,
-                    window["annotations"],
-                    geometry_config,
-                    loss,
-                    registered_depth=source.registered_depth,
-                ).items():
-                    if weights[name] > 0:
-                        batch_counts[name] = batch_counts.get(name, 0) + count
-                        batch_sums[name] = batch_sums.get(name, 0.0) + value * count
-            for name, value in loss.components.items():
-                count = loss.future_counts.get(
-                    name,
-                    loss.visibility_observations
-                    if name == "visibility"
-                    else loss.matched_observations,
-                )
-                if count and weights[name] > 0:
-                    batch_counts[name] = batch_counts.get(name, 0) + count
-                    batch_sums[name] = batch_sums.get(name, 0.0) + value * count
-
         if not batch_counts:
+            if parallel is not None:
+                objective.backward()  # Finish the reducer even on a wholly unlabeled step.
             skipped += 1
             continue
-        objective = sum(
-            weights[name] * value / batch_counts[name] for name, value in batch_sums.items()
-        )
-        if not torch.isfinite(objective):
+        if parallel is None and not torch.isfinite(objective):
             raise FloatingPointError("Non-finite entity loss. Optimizer step skipped.")
 
         objective.backward()
         nn.utils.clip_grad_norm_(optimized_parameters, max_norm, error_if_nonfinite=True)
         optimizer.step()
         steps += 1
+        if config.log_every and steps % config.log_every == 0 and rank() == 0:
+            total = sum(
+                weights[k] * float(v.detach()) / batch_counts[k] for k, v in batch_sums.items()
+            )
+            print(
+                f"step={steps} source={source_name} loss={total:.5f} skipped={skipped}", flush=True
+            )
         source_steps[source_name] = source_steps.get(source_name, 0) + 1
         source_counts = source_loss_counts.setdefault(source_name, {})
         for name, value in batch_sums.items():
@@ -209,3 +153,138 @@ def train_epoch(
     losses = {name: value / max(1, counts[name]) for name, value in sums.items()}
     losses["total"] = sum(weights[name] * value for name, value in losses.items())
     return EpochResult(losses, steps, skipped, source_steps, counts, source_loss_counts)
+
+
+def _batch_losses(
+    model, batch, source, config, device, weights, anticipation_config, memory_config
+):
+    """One forward graph covers an entire episode, including all reused parameters."""
+    if not batch:
+        return {}, {}
+    geometry_config = getattr(model, "geometry_config", None)
+    shared_context = getattr(getattr(source.loader, "dataset", None), "shared_context", False)
+    pair = isinstance(batch, (tuple, list))
+    windows = batch if pair else (batch,)
+    memory = None
+    earlier = None
+    frame_history = []
+    previous_cutoff = forecast_context = None
+    batch_sums = {}
+    batch_counts: dict[str, int] = {}
+    segment_actions = source.segment_actions and weights.get("action_segmentation", 0) > 0
+    for index, window in enumerate(windows):
+        predictions, memory = forward_window(
+            model,
+            window,
+            device,
+            memory=memory,
+            previous_cutoff=previous_cutoff,
+            forecast_context=forecast_context,
+            use_memory=source.use_memory,
+            segment_actions=segment_actions,
+        )
+        previous_cutoff = window["cutoff_sec"] if pair else None
+        forecast_context = predictions.get("forecast_context") if shared_context else None
+        if segment_actions:
+            logits = predictions["action_segmentation_logits"]
+            labels = segmentation_targets(window, model.segmentation_labels).to(logits.device)
+            valid = (labels >= 0) & (labels < logits.shape[-1])
+            if "new_observation_frames" in predictions:
+                valid &= predictions["new_observation_frames"]
+            count = int(valid.sum())
+            if count:
+                name = "action_segmentation"
+                value = F.cross_entropy(logits[valid].float(), labels[valid], reduction="sum")
+                batch_sums[name] = batch_sums.get(name, 0.0) + value
+                batch_counts[name] = batch_counts.get(name, 0) + count
+        events = (
+            source.targets(window)
+            if (source.targets is not None and index == len(windows) - 1)
+            else None
+        )
+        loss = compute_entity_loss(
+            predictions,
+            window["annotations"],
+            config.loss,
+            future_events=events,
+            future_config=anticipation_config,
+            earlier=earlier if memory_config is not None else None,
+            verb_indices=source.targets.valid_indices if source.targets is not None else None,
+            forecast_slots_valid=(
+                forecast_slot_valid(window, predictions, frame_history, training=True)
+                if events is not None
+                and any(event and event.target_instance_id is not None for event in events)
+                else None
+            ),
+        )
+        if source.targets is not None and index < len(windows) - 1:
+            remember_frame_ids(window, predictions, frame_history)
+        earlier = loss
+        if "coarse_depth" in predictions:
+            for name, (value, count) in geometry_losses(
+                predictions,
+                window["annotations"],
+                geometry_config,
+                loss,
+                registered_depth=source.registered_depth,
+            ).items():
+                if count and weights[name] > 0:
+                    batch_counts[name] = batch_counts.get(name, 0) + count
+                    batch_sums[name] = batch_sums.get(name, 0.0) + value * count
+        for name, value in loss.components.items():
+            count = loss.future_counts.get(
+                name,
+                loss.visibility_observations if name == "visibility" else loss.matched_observations,
+            )
+            if count and weights[name] > 0:
+                batch_counts[name] = batch_counts.get(name, 0) + count
+                batch_sums[name] = batch_sums.get(name, 0.0) + value * count
+
+    return batch_sums, batch_counts
+
+
+def parallel_loss(model, device):
+    # The model controls transfers (including CPU-only timestamps and annotations).
+    return DistributedDataParallel(
+        _DistributedLoss(model, device),
+        device_ids=None,
+        find_unused_parameters=True,
+        gradient_as_bucket_view=True,
+    )
+
+
+class _DistributedLoss(nn.Module):
+    """Only expose the optimized scalar to DDP, never auxiliary model predictions."""
+
+    def __init__(self, model, device):
+        super().__init__()
+        self.model = model
+        # Empty ranks must trigger a reducer hook. Never pass this scalar to the optimizer.
+        self.anchor = nn.Parameter(torch.zeros((), device=device))
+
+    def forward(self, batch, source, config, device, weights, anticipation_config, memory_config):
+        sums, counts = _batch_losses(
+            self.model, batch, source, config, device, weights, anticipation_config, memory_config
+        )
+        names = sorted(weights)
+        # All ranks use identical collective sizes, even if only one has hand or mask labels.
+        zero = self.anchor.detach()
+        values = torch.stack([sums.get(key, zero).detach().double() for key in names])
+        numbers = values.new_tensor([counts.get(key, 0) for key in names])
+        stats = torch.stack([values, numbers])
+        dist.all_reduce(stats)
+        totals, sizes = stats.tolist()
+        global_counts = {key: int(n) for key, n in zip(names, sizes, strict=True) if n}
+        if not all(math.isfinite(x) for x in totals):
+            raise FloatingPointError("Non-finite distributed loss. Optimizer step skipped.")
+        # DDP averages gradients across ranks. Normalize each component by global evidence.
+        objective = self.anchor * 0
+        for name, value in sums.items():
+            objective = objective + value * (world_size() * weights[name] / global_counts[name])
+        # Agree on failure before backward, so peers never wait in a gradient collective.
+        invalid = (~objective.detach().isfinite()).int()
+        dist.all_reduce(invalid)
+        if invalid.item():
+            raise FloatingPointError("Non-finite distributed objective. Optimizer step skipped.")
+        global_sums = {key: stats[0, i] for i, key in enumerate(names) if key in global_counts}
+        return objective, global_sums, global_counts

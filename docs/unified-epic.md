@@ -20,7 +20,36 @@ python tools/run.py val experiment=epic_unified --checkpoint outputs/epic_unifie
 
 仅用 EPIC 动作标签训练时可执行 `unset VISOR_ROOT`。如果训练窗里没有与 VISOR 精确对齐的人工标注，训练器会提示缺少手部和实例分割监督。检查 `outputs/epic_unified/metrics.json` 的 `loss_counts` 以及验证集的 `epic_dataset_annotated_frame_occurrences`。后者按帧在窗口中出现的次数计算。
 
-默认使用单个 CUDA 设备、冻结骨干、批量大小 1。初次检查可追加 `training.max_batches_per_epoch=2 evaluation.max_batches=2 output_dir=outputs/unified_check`。断点续训追加 `--checkpoint outputs/epic_unified/last.pt`，并将总轮数设为大于已完成轮数。更改槽位数量或模型结构后重新训练，避免混用实验目录。
+直接用 Python 运行时默认使用单个 CUDA 设备、冻结骨干、批量大小 1。初次检查可追加 `training.max_batches_per_epoch=2 evaluation.max_batches=2 output_dir=outputs/unified_check`。断点续训追加 `--checkpoint outputs/epic_unified/last.pt`，并将总轮数设为大于已完成轮数。更改槽位数量或模型结构后重新训练，避免混用实验目录。
+
+## EPIC + VISOR 双卡训练
+
+使用 `experiment=epic_unified_visor` 联合训练动作预判和稀疏掩码。这个配置要求训练窗口实际命中 VISOR 人工标注。如果只有动作标签，仍可使用 `experiment=epic_unified`。训练前请确认安装了项目与随附的 VGGT-Ω，且两张卡均可见。
+
+在仓库根目录设置环境变量。下面的启动脚本已把前三个数据路径设为默认值，其他机器可通过环境变量覆盖。预训练权重请填写本机路径。
+
+```bash
+export EPIC_RGB_ROOT=/data2/gaojia/datasets/EPIC-KITCHENS
+export EPIC_ANNOTATIONS=/data2/gaojia/code/epic-kitchen/epic-kitchens-100-annotations
+export VISOR_ROOT=/data2/gaojia/datasets/EPIC-VISOR/parts
+export VGGT_OMEGA_CHECKPOINT=/path/to/vggt_omega_1b_512.pt
+export CUDA_VISIBLE_DEVICES=0,1
+python -m torch.distributed.run --standalone --nproc-per-node=2 tools/check_ddp.py
+bash tools/train_epic_visor.sh training.epochs=5 training.log_every=20
+```
+
+通信自检无需数据或预训练权重。它用两个进程比较分布式更新和手算梯度，覆盖单卡缺标、整步无监督、有效标注数不同和最后一批不足两卡。CPU 可在自检命令末尾追加 `--device cpu`。
+
+- 启动脚本使用单机 torchrun。每张卡一个模型副本，当前默认每卡一个窗口，每步通常共两个窗口。增加并行进程数可设置 `NPROC_PER_NODE`。如果单卡显存不足，多卡数据并行仍然要求每张卡能容纳完整模型和本地批次。
+- VISOR 根目录要包含 `frame_mapping.json`、`GroundTruth-SparseAnnotations/annotations/train/P01_01.json` 及对应的 `GroundTruth-SparseAnnotations/rgb_frames/train/P01/P01_01/*.jpg`。视频 ID 以实际子集为准。压缩包需要解压。未对齐帧不提供掩码负例。启动日志中检查 `annotated_frame_occurrences`，每轮检查 `metrics.json` 中的 `loss_counts`。若只抽很少的批次，可能碰不到任何掩码，此时严格模式会报错，需增加采样批次。
+- 训练按轮次打乱，最后一批不补重复样本。某一进程没有标注时仍参加梯度同步。每个损失项按所有进程的有效标注数归一化。全局无监督时不更新优化器。多来源任务保持原有加权循环取样策略。
+- EPIC 验证按原顺序分片，对各类别的样本数和命中数求和后计算宏召回率。`evaluation.max_batches` 限制全局验证批次数。`training.max_batches_per_epoch` 限制每轮同步训练步数。需要完整录像的动作分割验证保留完整序列。测试预测由主进程顺序导出。
+- 只有主进程写 `config.yaml`、`metrics.json`、`last.pt` 和 `best.pt`。每轮结束保存一次。恢复训练需使用相同的进程数、数据路径和优化配置，`training.epochs` 填目标总轮数。验证和测试可用单卡。若主机内存紧张，设置 `loader.num_workers=0`。
+
+```bash
+bash tools/train_epic_visor.sh training.epochs=10 --checkpoint outputs/epic_unified_visor/last.pt
+python tools/run.py val experiment=epic_unified_visor --checkpoint outputs/epic_unified_visor/best.pt
+```
 
 ## 输入和监督
 
@@ -51,4 +80,4 @@ python tools/run.py train experiment=epic_unified model.entity_pair_bias=false o
 python tools/run.py train experiment=epic_unified model.num_hand_queries=0 output_dir=outputs/no_hand_slots
 ```
 
-运行 `python -m pytest -q tests/test_unified.py` 检查合成 MP4 取帧、稀疏标注对齐、缺标、遮挡、梯度和预测导出。端到端测试使用缩小宽度的 VGGT-Ω 和随机初始化权重。
+运行 `python -m pytest -q tests/test_unified.py` 检查合成 MP4 取帧、稀疏标注对齐、缺标、遮挡、梯度和预测导出。端到端测试使用缩小宽度的 VGGT-Ω 和随机初始化权重。模型宽度随检查点保存。官方预训练模型保持默认的 `model.backbone_embed_dim=1024`，仅在小规模接口测试时使用 64。

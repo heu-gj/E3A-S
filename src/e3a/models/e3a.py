@@ -72,7 +72,9 @@ class E3A(nn.Module):
         if not math.isfinite(self.anticipation_horizon_sec) or self.anticipation_horizon_sec <= 0:
             raise ValueError("anticipation_horizon_sec must be finite and positive.")
         self.backbone = VGGTOmegaBackbone(
-            config.backbone_checkpoint, autocast=config.backbone_autocast
+            config.backbone_checkpoint,
+            autocast=config.backbone_autocast,
+            embed_dim=config.backbone_embed_dim,
         )
         self.write_scene_registers = config.write_scene_registers
         self.entity_queries = nn.Parameter(

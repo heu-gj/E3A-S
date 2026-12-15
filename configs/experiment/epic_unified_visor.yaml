@@ -1,0 +1,15 @@
+# @package _global_
+defaults:
+  - epic_unified
+  - _self_
+
+data:
+  root: ${oc.env:VISOR_ROOT}
+loader:
+  batch_size: 1
+  num_workers: 2
+  pin_memory: true
+training:
+  require_visor_masks: true
+  log_every: 20
+output_dir: outputs/epic_unified_visor

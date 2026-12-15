@@ -4,11 +4,13 @@ from dataclasses import asdict
 from pathlib import Path
 
 from e3a.config import load_config
+from e3a.distributed import launch, rank
 from e3a.runner import test, train, val
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train, validate or test E3A.")
+    parser.add_argument("--local-rank", "--local_rank", type=int, help=argparse.SUPPRESS)
     parser.add_argument("stage", choices=("train", "val", "test"))
     parser.add_argument(
         "--config-dir", type=Path, default=Path(__file__).resolve().parents[1] / "configs"
@@ -21,12 +23,15 @@ def main() -> None:
         parser.error("val and test require --checkpoint")
 
     config = load_config(args.config_dir, overrides=args.overrides)
-    if args.stage == "train":
-        result = train(config, resume_from=args.checkpoint)
-    else:
-        evaluate = val if args.stage == "val" else test
-        result = evaluate(config, checkpoint=args.checkpoint, source=args.source)
-    print(json.dumps(asdict(result), default=str, indent=2))
+    with launch(config):
+        if args.stage == "train":
+            result = train(config, resume_from=args.checkpoint)
+        elif args.stage == "val":
+            result = val(config, checkpoint=args.checkpoint, source=args.source)
+        elif rank() == 0:
+            result = test(config, checkpoint=args.checkpoint, source=args.source)
+        if rank() == 0:
+            print(json.dumps(asdict(result), default=str, indent=2))
 
 
 if __name__ == "__main__":

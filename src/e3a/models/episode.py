@@ -30,7 +30,9 @@ def forward_window(
         or getattr(getattr(model, "config", None), "forecast_last_query", False)
     ):
         options["protocol_cutoff_sec"] = window["protocol_cutoff_sec"]
-    outputs, memory = model(window["rgb"].to(device), window["frame_timestamps_sec"], **options)
+    outputs, memory = model(
+        window["rgb"].to(device, non_blocking=True), window["frame_timestamps_sec"], **options
+    )
     if previous_cutoff is not None and "new_observation_frames" not in outputs:
         outputs["new_observation_frames"] = (
             window["frame_timestamps_sec"] > previous_cutoff[:, None]

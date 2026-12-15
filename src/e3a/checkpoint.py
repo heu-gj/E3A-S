@@ -19,6 +19,13 @@ def model_metadata(config: ModelConfig) -> dict:
 def checkpoint_model_config(config: ModelConfig, saved: dict) -> ModelConfig:
     if "model_config" in saved:
         values = dict(saved["model_config"])
+        # Older diagnostic checkpoints omitted the width of the VGGT-Omega backbone.
+        camera = saved.get("model", {}).get("backbone.model.aggregator.camera_token")
+        if (
+            camera is not None
+            and values.setdefault("backbone_embed_dim", camera.shape[-1]) != camera.shape[-1]
+        ):
+            raise ValueError("VGGT-Omega width in the checkpoint does not match its tensors.")
         values["memory"] = MemoryConfig(**values["memory"])
         values["geometry"] = GeometryConfig(**values["geometry"])
         return ModelConfig(**values)

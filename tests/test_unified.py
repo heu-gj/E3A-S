@@ -184,15 +184,8 @@ def test_end_to_end_unified_training_with_narrow_omega(unified_clip, monkeypatch
     from e3a.training.loop import train_epoch
 
     monkeypatch.syspath_prepend(str(ROOT / "third_party/vggt-omega"))
-    from vggt_omega.models import VGGTOmega
-
-    # Exercise the repository's real patch, register, camera and dense paths on CPU.
-    original = VGGTOmega.__init__
-
-    def narrow(self, *, autocast):
-        original(self, embed_dim=64, autocast=autocast)
-
-    monkeypatch.setattr(VGGTOmega, "__init__", narrow)
+    # Exercise the real patch, register, camera and dense paths at reduced width.
+    unified_clip.model.backbone_embed_dim = 64
     torch.manual_seed(3)
     cfg = unified_clip
     cfg.model.action_labels = ["1", "2"]
@@ -244,3 +237,16 @@ def test_end_to_end_unified_training_with_narrow_omega(unified_clip, monkeypatch
     assert len(records) == 8
     assert records[-1]["forecast"]["target_slot"] not in [0, 1]
     assert all("role" in entity for record in records for entity in record["entities"])
+
+
+def test_checkpoint_width_is_restored_and_validated():
+    old = model_metadata(ModelConfig())
+    old.pop("backbone_embed_dim")
+    state = {
+        "model_config": old,
+        "model": {"backbone.model.aggregator.camera_token": torch.empty(1, 2, 1, 64)},
+    }
+    assert checkpoint_model_config(ModelConfig(), state).backbone_embed_dim == 64
+    old["backbone_embed_dim"] = 1024
+    with pytest.raises(ValueError, match="width"):
+        checkpoint_model_config(ModelConfig(), state)

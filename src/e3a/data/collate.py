@@ -7,6 +7,8 @@ from torch.utils.data import default_collate
 
 def collate_windows(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Stack tensors and retain variable-length action annotations per sample."""
+    if not samples:
+        return {}  # Empty distributed tail, no repeated observations.
     batch = default_collate(
         [
             {key: value for key, value in sample.items() if key != "annotations"}

@@ -1,7 +1,10 @@
 from collections.abc import Iterator
+from itertools import islice
 
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import BatchSampler, Dataset, RandomSampler, SequentialSampler
+
+from ..distributed import rank, world_size
 
 
 def sample_observation_windows(
@@ -54,7 +57,14 @@ class PairedWindows(Dataset):
 class EpisodeBatchSampler:
     """Batch episodes of equal length so every element has real observations."""
 
-    def __init__(self, dataset: PairedWindows, batch_size: int, *, shuffle: bool) -> None:
+    def __init__(
+        self,
+        dataset: PairedWindows,
+        batch_size: int,
+        *,
+        shuffle: bool,
+        generator: torch.Generator | None = None,
+    ) -> None:
         if batch_size < 1:
             raise ValueError("Batch size must be positive.")
         self.groups: dict[int, list[int]] = {}
@@ -62,20 +72,66 @@ class EpisodeBatchSampler:
             self.groups.setdefault(len(episode), []).append(index)
         self.batch_size = batch_size
         self.shuffle = shuffle
+        self.generator = generator
 
     def __iter__(self) -> Iterator[list[int]]:
         batches = []
         for indices in self.groups.values():
             if self.shuffle:
-                indices = [indices[i] for i in torch.randperm(len(indices)).tolist()]
+                indices = [
+                    indices[i]
+                    for i in torch.randperm(len(indices), generator=self.generator).tolist()
+                ]
             batches.extend(
                 indices[start : start + self.batch_size]
                 for start in range(0, len(indices), self.batch_size)
             )
-        order = torch.randperm(len(batches)).tolist() if self.shuffle else range(len(batches))
+        order = (
+            torch.randperm(len(batches), generator=self.generator).tolist()
+            if self.shuffle
+            else range(len(batches))
+        )
         yield from (batches[index] for index in order)
 
     def __len__(self) -> int:
         return sum(
             (len(group) + self.batch_size - 1) // self.batch_size for group in self.groups.values()
         )
+
+
+class RankBatches:
+    """Stride through the same global batches. Empty tail slots participate only in training."""
+
+    def __init__(self, dataset, batch_size, *, train, seed, episodes=False, limit=None):
+        self.rank = rank()
+        self.world = world_size()
+        self.train = train
+        self.seed = seed
+        self.generator = torch.Generator()
+        if episodes:
+            self.batches = EpisodeBatchSampler(
+                dataset, batch_size, shuffle=train, generator=self.generator
+            )
+        else:
+            sampler = (
+                RandomSampler(dataset, generator=self.generator)
+                if train
+                else SequentialSampler(dataset)
+            )
+            self.batches = BatchSampler(sampler, batch_size, drop_last=False)
+        self.set_epoch(0)
+        self.total = len(self.batches)
+        if limit is not None:
+            self.total = min(self.total, limit)
+
+    def set_epoch(self, epoch):
+        self.generator.manual_seed(self.seed + epoch)
+
+    def __len__(self):
+        start = 0 if self.train else self.rank
+        return len(range(start, self.total, self.world))
+
+    def __iter__(self):
+        yield from islice(self.batches, self.rank, self.total, self.world)
+        if self.train and self.total % self.world and self.rank >= self.total % self.world:
+            yield []

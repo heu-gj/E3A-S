@@ -11,6 +11,8 @@ from torch.utils.data import DataLoader
 from ..config import EvaluationConfig
 from ..data.anticipation import AnticipationTargets
 from ..data.entity_targets import build_entity_targets
+from ..data.windows import RankBatches
+from ..distributed import merge_metrics
 from ..models.episode import forecast_slot_valid, forward_window, remember_frame_ids
 from .action_segmentation import ActionSegmentationEvaluator
 from .anticipation import AnticipationMetrics, decode_forecasts
@@ -377,6 +379,37 @@ def evaluate(
             if segmentation is not None
             else {}
         )
+
+    if isinstance(getattr(loader, "batch_sampler", None), RankBatches):
+        reduced = merge_metrics(
+            stats,
+            future_stats,
+            contacts,
+            hands,
+            cross_view,
+            windows=windows,
+            mean_cutoff_lag=mean_cutoff_lag,
+            continuations=continuations,
+            continuation_hits=continuation_hits,
+            paired_episodes=paired_episodes,
+            anchored_continuations=anchored_continuations,
+            saturated=saturated,
+            coarse_aligned=coarse_aligned,
+            fine_aligned=fine_aligned,
+            measured_centers=measured_centers,
+            alignment_attempts=alignment_attempts,
+        )
+        windows = reduced["windows"]
+        mean_cutoff_lag = reduced["mean_cutoff_lag"]
+        continuations = reduced["continuations"]
+        continuation_hits = reduced["continuation_hits"]
+        paired_episodes = reduced["paired_episodes"]
+        anchored_continuations = reduced["anchored_continuations"]
+        saturated = reduced["saturated"]
+        coarse_aligned = reduced["coarse_aligned"]
+        fine_aligned = reduced["fine_aligned"]
+        measured_centers = reduced["measured_centers"]
+        alignment_attempts = reduced["alignment_attempts"]
 
     metrics = {"windows": windows, **stats.compute(), **segmentation_metrics}
     metrics.update(cross_view.compute())

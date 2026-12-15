@@ -15,7 +15,7 @@ class BackboneStub(nn.Module):
     token_dim = 8
     pixel_dim = 3
 
-    def __init__(self, checkpoint, *, autocast):
+    def __init__(self, checkpoint, *, autocast, embed_dim):
         super().__init__()
         self.scale = nn.Parameter(torch.ones(()))
 
