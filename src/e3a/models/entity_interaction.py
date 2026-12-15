@@ -9,7 +9,9 @@ from ..geometry.alignment import GeometryMemory, Similarity
 class EntityInteraction(nn.Module):
     """Read patch and scene tokens, then write entity context to the scene registers."""
 
-    def __init__(self, backbone_dim: int, entity_dim: int, num_heads: int) -> None:
+    def __init__(
+        self, backbone_dim: int, entity_dim: int, num_heads: int, *, temporal: bool = False
+    ) -> None:
         super().__init__()
         self.project_context = nn.Sequential(
             nn.LayerNorm(backbone_dim), nn.Linear(backbone_dim, entity_dim)
@@ -22,6 +24,19 @@ class EntityInteraction(nn.Module):
         self.write_attention = nn.MultiheadAttention(entity_dim, num_heads, batch_first=True)
         self.project_update = nn.Linear(entity_dim, backbone_dim)
         self.write_gate = nn.Parameter(torch.tensor(0.01))
+        self.temporal = (
+            nn.TransformerEncoderLayer(
+                entity_dim,
+                num_heads,
+                4 * entity_dim,
+                dropout=0.0,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            if temporal
+            else None
+        )
 
     def forward(
         self,
@@ -77,6 +92,13 @@ class EntityInteraction(nn.Module):
             normalized, normalized, normalized, need_weights=False
         )
         entities = (flat_entities + interaction).reshape_as(entities)
+
+        if self.temporal is not None and entities.shape[1] > 1:
+            # [B,T,K,D] -> [B*K,T,D]. Every slot can use its own full observed
+            # history, including evidence for a target hidden at the cutoff.
+            tracks = entities.transpose(1, 2)
+            updated = self.temporal(tracks.flatten(0, 1))
+            entities = updated.reshape_as(tracks).transpose(1, 2)
 
         if not write_scene_registers:
             return tokens, entities

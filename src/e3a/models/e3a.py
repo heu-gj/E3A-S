@@ -14,6 +14,7 @@ from ..geometry.entity_state import (
     fine_patch_points,
     measure_entities,
 )
+from ..geometry.motion import pair_features
 from .backbones import VGGTOmegaBackbone
 from .entity_interaction import EntityInteraction
 from .entity_memory import EntityMemory, EntityMemoryUpdate
@@ -33,6 +34,17 @@ class E3A(nn.Module):
         self.config = config = deepcopy(config)
         if config.num_entity_queries < 1:
             raise ValueError("num_entity_queries must be positive.")
+        if (
+            config.num_hand_queries not in (0, 2)
+            or config.num_hand_queries >= config.num_entity_queries
+        ):
+            raise ValueError("Reserve zero or two hand queries and at least one object query.")
+        if config.entity_num_classes < 0:
+            raise ValueError("entity_num_classes must be nonnegative.")
+        if config.entity_pair_bias and not (config.geometry.enabled and config.geometry.use_hints):
+            raise ValueError("Entity pair bias requires geometry and geometry hints.")
+        if config.forecast_align_slots and (config.num_hand_queries or config.forecast_last_query):
+            raise ValueError("Final-frame slot remapping would mix reserved or occluded entities.")
         if config.geometry.use_registered_depth and not config.geometry.enabled:
             raise ValueError("Registered depth supervision requires enabled geometry.")
         self.action_labels = tuple(config.action_labels)
@@ -71,12 +83,20 @@ class E3A(nn.Module):
         self.entity_interactions = nn.ModuleDict(
             {
                 str(layer): EntityInteraction(
-                    self.backbone.token_dim, config.entity_dim, config.entity_attention_heads
+                    self.backbone.token_dim,
+                    config.entity_dim,
+                    config.entity_attention_heads,
+                    temporal=config.entity_temporal_attention,
                 )
                 for layer in (14, 20)
             }
         )
         self.entity_head = EntityHead(config.entity_dim, self.backbone.pixel_dim)
+        self.entity_classifier = (
+            nn.Linear(config.entity_dim, config.entity_num_classes)
+            if config.entity_num_classes
+            else None
+        )
         self.geometry_config = config.geometry
         geometry = self.geometry_config
         if geometry.align_windows and not (
@@ -116,7 +136,11 @@ class E3A(nn.Module):
             else None
         )
         self.relation_head = (
-            EntityRelationHead(config.entity_dim, predict_contact=config.predict_contact)
+            EntityRelationHead(
+                config.entity_dim,
+                predict_contact=config.predict_contact,
+                pair_bias=config.entity_pair_bias,
+            )
             if self.action_labels
             or config.predict_contact
             or (self.segmentation_labels and config.segmentation_use_entities)
@@ -132,6 +156,9 @@ class E3A(nn.Module):
                 len(self.action_labels),
                 self.anticipation_horizon_sec,
                 len(self.noun_labels),
+                readout_heads=config.entity_attention_heads if config.forecast_last_query else 0,
+                hand_slots=config.num_hand_queries,
+                visibility_threshold=geometry.visibility_threshold,
             )
         # Keep all shared parameters initialized identically in memory-on and memory-off runs.
         self.memory_update = (
@@ -199,7 +226,8 @@ class E3A(nn.Module):
                 raise ValueError("Protocol cutoff must be finite and at or after the last frame.")
             cutoff = protocol
 
-        relative_time = frame_timestamps_sec - frame_timestamps_sec[:, -1:]
+        origin = cutoff if self.config.forecast_last_query else frame_timestamps_sec[:, -1]
+        relative_time = frame_timestamps_sec - origin[:, None]
         time_embedding = self.time_projection(relative_time.to(self.entity_queries).unsqueeze(-1))
         entities = self.entity_queries + time_embedding.unsqueeze(2)
         timestamps = frame_timestamps_sec.to(device=entities.device)
@@ -275,6 +303,13 @@ class E3A(nn.Module):
         dense_features = predictions.pop("dense_features")
         predictions["entity_tokens"] = entities
         predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:]))
+        if hands := self.config.num_hand_queries:
+            predictions["hand_visible"] = (
+                predictions["visibility_logits"][:, :, :hands].sigmoid()
+                >= geometry.visibility_threshold
+            )
+        if self.entity_classifier is not None:
+            predictions["entity_class_logits"] = self.entity_classifier(entities)
         if memory_update is not None:
             if patches is None:
                 raise RuntimeError("Entity memory requires the VGGT-Ω layer 11 patch features.")
@@ -338,8 +373,16 @@ class E3A(nn.Module):
                     )
                 features = entity_geometry_features(predictions, reference_depth)
                 relation_entities = entities + self.geometry_relation(features.to(entities))
+            motion = None
+            if self.config.entity_pair_bias and view_indices is None:
+                centers = predictions["entity_centers_3d"]
+                valid = predictions["entity_center_valid"] & centers.isfinite().all(-1)
+                motion = pair_features(centers, valid, timestamps)
             relations, contact = self.relation_head(
-                relation_entities, predictions["boxes_cxcywh"], predictions["visibility_logits"]
+                relation_entities,
+                predictions["boxes_cxcywh"],
+                predictions["visibility_logits"],
+                motion=motion,
             )
             predictions["entity_relation_features"] = relations
             if contact is not None:

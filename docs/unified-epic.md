@@ -1,0 +1,54 @@
+# E3A 的全窗口实体预测
+
+`experiment=epic_unified` 从所有历史帧寻找实体，末帧负责发起查询。该预设独立于 `epic_rgb_anticipation` 和 `epic_visor_temporal`，旧模型仍可用各自的配置加载。
+
+## 训练与验证
+
+在仓库根目录安装当前项目和随仓库提供的 VGGT-Ω。将以下路径换成本机的目录和权重文件。预训练权重应当与仓库中的 VGGT-Ω 结构一致，冻结随机初始化的骨干只能用于接口测试。
+
+```bash
+python -m pip install -e . -e third_party/vggt-omega
+export EPIC_RGB_ROOT=/path/to/EPIC-KITCHENS
+export EPIC_ANNOTATIONS=/path/to/epic-kitchens-100-annotations
+export VGGT_OMEGA_CHECKPOINT=/path/to/vggt_omega_1b_512.pt
+# 可选。目录中需有 frame_mapping.json 和 GroundTruth-SparseAnnotations
+export VISOR_ROOT=/path/to/VISOR
+
+python tools/run.py train experiment=epic_unified training.epochs=5
+python tools/run.py val experiment=epic_unified --checkpoint outputs/epic_unified/last.pt
+```
+
+仅用 EPIC 动作标签训练时可执行 `unset VISOR_ROOT`。如果训练窗里没有与 VISOR 精确对齐的人工标注，训练器会提示缺少手部和实例分割监督。检查 `outputs/epic_unified/metrics.json` 的 `loss_counts` 以及验证集的 `epic_dataset_annotated_frame_occurrences`。后者按帧在窗口中出现的次数计算。
+
+默认使用单个 CUDA 设备、冻结骨干、批量大小 1。初次检查可追加 `training.max_batches_per_epoch=2 evaluation.max_batches=2 output_dir=outputs/unified_check`。断点续训追加 `--checkpoint outputs/epic_unified/last.pt`，并将总轮数设为大于已完成轮数。更改槽位数量或模型结构后重新训练，避免混用实验目录。
+
+## 输入和监督
+
+- 直接读取 `P01/videos/P01_01.MP4` 或 `.mp4`。同视频的完整帧率 JPEG 目录存在时优先读取 JPEG，目录格式为 `P01/rgb_frames/P01_01/frame_0000000001.jpg`。只选择本地有媒体且属于官方对应划分的视频。通过 `data.sequences.train` 和 `data.sequences.val` 可明确指定子集。
+- 默认在动作开始前 1 秒截止，从截止点向前每 0.5 秒采样，共 8 帧，首尾跨度 3.5 秒。按帧率向下取整，跳过历史不足的窗口。MP4 使用解码器报告的帧率和零起始帧号，输出帧号统一为 EPIC 的一起始编号。仅对等帧率原始视频使用此换算。
+- 槽位 0、1 分别负责左手和右手，槽位 2 至 33 负责物体。VISOR 同帧手部或已明确穿戴侧的手套使用固定匹配，物体使用 Hungarian 匹配。左右侧不明的手跳过监督。缺标帧不产生负例。只有确认人工标注帧完整覆盖两只可见手时，才设置 `data.visor_exhaustive_hands=true`，此时未出现的一侧可作为负例。手未接触物体与手不可见是两种状态。
+- `model.entity_num_classes` 默认为 0。启用辅助类别损失时设为大于最大物体 `class_id` 的整数，类别索引沿用 VISOR 原始编号。此选项与预判头的未来名词词表独立。
+- EPIC 的动词和名词组合只监督动作类别。EPIC 预设关闭事件时间和目标实例的直接监督。帧级 VISOR 标注也不能保证一个物体在不同帧拥有相同标注 ID。验证实例级预测还需要独立核验目标与轨迹的对应。
+
+## 模型与输出
+
+第 14、20 层在帧内读取特征，再将实体按槽位排成 `[B*K,T,D]` 执行窗口内的双向时间注意力，随后写回场景寄存器。整个观察窗处于截止点之前。默认不使用跨窗记忆，也不根据末帧重排历史槽位。
+
+三维实体中心在窗口第一相机坐标系内计算。关系打分加入基于相对偏移、距离、接近速度和运动有效位的偏置。无效实体对贡献零偏置。这些量具有窗口相对尺度。
+
+预测头使用末帧状态和一个共享学习向量读取同槽位历史。可见性影响末帧查询和历史权重。推理时整窗均低于 `model.geometry.visibility_threshold` 的物体会被排除。手仅提供上下文。为保留槽位索引，`future_target_logits` 的 35 个位置中前两项恒为负无穷，最后一项表示目标未定位。训练时不要直接对所有目标 logits 求均值。
+
+`hand_visible` 为逐帧左右手可见状态。输出的分割、二维框和三维中心沿用全体实体的同一槽位顺序，读取中心需检查 `entity_center_valid`。验证指标包括指定左右槽位的 `hand_mask_recall` 和已确认缺席样本的 `hand_absent_fpr`。分母为零时输出 null。预测 JSONL 包含实体角色、末帧的目标槽位和该槽对应的动词。
+
+## 对照实验
+
+每次独立改变一项并使用新的 `output_dir`。以下开关分别关闭跨帧交互、末帧查询读取、三维关系偏置和专用手槽。关闭关系偏置仍保留几何骨干和几何提示。
+
+```bash
+python tools/run.py train experiment=epic_unified model.entity_temporal_attention=false output_dir=outputs/no_temporal
+python tools/run.py train experiment=epic_unified model.forecast_last_query=false output_dir=outputs/no_last_query
+python tools/run.py train experiment=epic_unified model.entity_pair_bias=false output_dir=outputs/no_pair_bias
+python tools/run.py train experiment=epic_unified model.num_hand_queries=0 output_dir=outputs/no_hand_slots
+```
+
+运行 `python -m pytest -q tests/test_unified.py` 检查合成 MP4 取帧、稀疏标注对齐、缺标、遮挡、梯度和预测导出。端到端测试使用缩小宽度的 VGGT-Ω 和随机初始化权重。

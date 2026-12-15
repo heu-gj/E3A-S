@@ -1,6 +1,11 @@
 backbone_checkpoint: ${oc.env:VGGT_OMEGA_CHECKPOINT,null}
 backbone_autocast: false
 num_entity_queries: 16
+num_hand_queries: 0
+entity_temporal_attention: false
+entity_pair_bias: false
+forecast_last_query: false
+entity_num_classes: 0
 entity_dim: 256
 entity_attention_heads: 8
 write_scene_registers: true

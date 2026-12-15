@@ -13,6 +13,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from ...config import DataConfig
+from ..video import read_frames, video_info
 from .hoi4d_annotations import ActionSegment
 
 
@@ -78,6 +79,33 @@ def _labels(objects: list[dict], size: tuple[int, int], source: tuple[int, int])
     return ids, semantic
 
 
+def _hand_ids(
+    objects: list[dict], offset: int, exhaustive: bool, *, ignore: list[int] | None = None
+) -> list[int]:
+    """Per side: positive frame-local ID, confirmed absent (0), or unknown (-1)."""
+    hands = [[], []]
+    ambiguous = False
+    for instance, obj in enumerate(objects, offset + 1):
+        name = str(obj.get("name", "")).casefold().strip()
+        worn = str(obj.get("on_which_hand", "")).casefold().strip()
+        if not worn and name in {"left glove", "right glove"} and "in_contact_object" in obj:
+            worn = name.split()[0]
+        if name == "left hand" or worn in {"left", "left hand"}:
+            hands[0].append(instance)
+        elif name == "right hand" or worn in {"right", "right hand"}:
+            hands[1].append(instance)
+        elif name == "hand" or "in_contact_object" in obj:
+            ambiguous = True
+            if ignore is not None:
+                ignore.append(instance)
+    if ignore is not None:
+        for ids in hands:
+            if len(ids) > 1:
+                ignore.extend(ids)
+    missing = 0 if exhaustive and not ambiguous else -1
+    return [ids[0] if len(ids) == 1 else -1 if ids else missing for ids in hands]
+
+
 def _contacts(objects: list[dict], offset: int):
     ids = {obj["id"]: index for index, obj in enumerate(objects, offset + 1) if "id" in obj}
     for actor, obj in enumerate(objects, offset + 1):
@@ -115,11 +143,21 @@ def _epic_rgb_folders(root: Path, videos) -> dict[str, Path]:
             if path.is_dir():
                 folders[video] = path
                 break
+        else:
+            # Original EPIC releases and the 500 GB subset use Pxx/videos/Pxx_yy.MP4.
+            for ext in (".MP4", ".mp4"):
+                path = root / participant / "videos" / (video + ext)
+                if path.is_file():
+                    folders[video] = path
+                    break
     return folders
 
 
 def _epic_rgb_windows(rows, folder, fps, config, visor_images, coverage):
     """Sample one-based, full-rate EPIC frames on a backwards time grid."""
+    video_length = None
+    if folder.is_file():
+        video_length, fps, _ = video_info(folder)
     count = config.frames_per_window
     period = config.epic_sample_period_sec
     if count > 1 and period * fps < 1:
@@ -142,8 +180,13 @@ def _epic_rgb_windows(rows, folder, fps, config, visor_images, coverage):
             if index < 1 or timestamp < cutoff - config.epic_lookback_sec:
                 coverage["insufficient_history"] += 1
                 break
-            image = folder / f"frame_{index:010d}.jpg"
-            if not image.is_file():
+            if video_length is not None:
+                image = folder
+                missing = index > video_length
+            else:
+                image = folder / f"frame_{index:010d}.jpg"
+                missing = not image.is_file()
+            if missing:
                 coverage["missing_rgb_windows"] += 1
                 break
             frames.append(_Frame(index, timestamp, image, visor_images.get(index)))
@@ -182,7 +225,14 @@ class _Observation:
 class VISORDataset(Dataset):
     """Read VISOR frames or EPIC RGB windows with optional frame-matched VISOR masks."""
 
-    def __init__(self, config: DataConfig, split: str, sequence_ids: list[str]) -> None:
+    def __init__(
+        self,
+        config: DataConfig,
+        split: str,
+        sequence_ids: list[str],
+        *,
+        separate_hands: bool = False,
+    ) -> None:
         if config.epic_annotations is None:
             raise ValueError(
                 "Set data.epic_annotations to the EPIC-100 CSV directory for frame timing."
@@ -190,6 +240,8 @@ class VISORDataset(Dataset):
         root = Path(config.root).expanduser() if config.root is not None else None
         epic_protocol = config.source == "epic_visor"
         self.dense_rgb = config.epic_rgb_root is not None
+        self.separate_hands = separate_hands
+        self.exhaustive_hands = config.visor_exhaustive_hands
         media_splits = (split,)
         if (
             epic_protocol
@@ -243,7 +295,9 @@ class VISORDataset(Dataset):
                 rgb_root = Path(config.epic_rgb_root).expanduser()
                 rgb_folders = _epic_rgb_folders(rgb_root, actions)
                 if not rgb_folders:
-                    raise FileNotFoundError(f"No {split} EPIC RGB folders below {rgb_root}.")
+                    raise FileNotFoundError(
+                        f"No {split} EPIC RGB folders or original MP4s below {rgb_root}."
+                    )
                 available = set(rgb_folders)
                 if split == "train" and config.epic_use_visor_train_only:
                     if root is None:
@@ -355,28 +409,49 @@ class VISORDataset(Dataset):
         window = self.windows[index]
         rgbs, instances, semantics, available, contacts = [], [], [], [], []
         offset = 0
-        for frame in window.frames:
-            image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
-            if image is None:
-                raise OSError(f"Could not decode RGB: {frame.path}")
-            source = image.shape[:2]
-            size = self.image_size or source
-            if size != source:
-                image = cv2.resize(image, size[::-1], interpolation=cv2.INTER_AREA)
-            rgbs.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        hand_ids = []
+        media = window.frames[0].path
+        decoded = None
+        if media.suffix.lower() == ".mp4":
+            # The official index starts at one, OpenCV video positions at zero.
+            decoded = read_frames(
+                media,
+                [frame.index - 1 for frame in window.frames],
+                self.image_size or video_info(media)[2],
+            )
+        for position, frame in enumerate(window.frames):
+            if decoded is None:
+                image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
+                if image is None:
+                    raise OSError(f"Could not decode RGB: {frame.path}")
+                source = image.shape[:2]
+                size = self.image_size or source
+                if size != source:
+                    image = cv2.resize(image, size[::-1], interpolation=cv2.INTER_AREA)
+                rgbs.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+            else:
+                size = decoded.shape[1:3]
+                rgbs.append(decoded[position])
             annotation_image = frame.visor_image
             objects = window.objects.get(annotation_image.name) if annotation_image else None
             available.append(objects is not None)
             if objects is None:
                 ids = semantic = np.full(size, -1, dtype=np.int32)
                 contacts.append(())
+                hand_ids.append([-1, -1])
             else:
                 if self.dense_rgb:
                     # Polygons use the VISOR image grid, which can differ from the EPIC JPEG.
                     with Image.open(annotation_image) as annotated:
                         source = (annotated.height, annotated.width)
                 ids, semantic = _labels(objects, size, source)
+                ignored = []
+                hand_ids.append(_hand_ids(objects, offset, self.exhaustive_hands, ignore=ignored))
                 ids[ids > 0] += offset
+                if self.separate_hands and ignored:
+                    # Never train a generic object slot on a hand of uncertain side.
+                    uncertain = np.isin(ids, ignored)
+                    ids[uncertain] = semantic[uncertain] = -1
                 contacts.append(tuple(_contacts(objects, offset)))
                 offset += len(objects)
             instances.append(ids)
@@ -391,6 +466,7 @@ class VISORDataset(Dataset):
             "cutoff_sec": timestamps[-1],
             "annotations": {
                 "instance_map": masks,
+                "hand_instance_ids": torch.tensor(hand_ids),
                 "semantic_map": torch.from_numpy(np.stack(semantics)),
                 "pixel_valid": masks >= 0,
                 "mask_available": torch.tensor(available),

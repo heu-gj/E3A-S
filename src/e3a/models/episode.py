@@ -25,7 +25,10 @@ def forward_window(
         options["segment_actions"] = segment_actions
     if "view_indices" in window:
         options["view_indices"] = window["view_indices"]
-    if "protocol_cutoff_sec" in window and getattr(model, "forecast_history", None) is not None:
+    if "protocol_cutoff_sec" in window and (
+        getattr(model, "forecast_history", None) is not None
+        or getattr(getattr(model, "config", None), "forecast_last_query", False)
+    ):
         options["protocol_cutoff_sec"] = window["protocol_cutoff_sec"]
     outputs, memory = model(window["rgb"].to(device), window["frame_timestamps_sec"], **options)
     if previous_cutoff is not None and "new_observation_frames" not in outputs:

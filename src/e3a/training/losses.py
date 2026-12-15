@@ -77,7 +77,11 @@ def compute_entity_loss(
 ) -> EntityLoss:
     visibility_logits = predictions["visibility_logits"].float()
     zero = visibility_logits.sum() * 0
-    sums = {field.name: zero for field in fields(weights) if field.name != "contact"}
+    sums = {
+        field.name: zero
+        for field in fields(weights)
+        if field.name not in {"contact", "entity_category"}
+    }
     matched_count = visibility_count = 0
     future_sums: dict[str, Tensor] = {}
     future_counts: dict[str, int] = {}
@@ -126,11 +130,17 @@ def compute_entity_loss(
                     same &= ~predictions["entity_lost"][index, previous_slots]
                 reserved = previous_ids[same], previous_slots[same]
         frame_local = annotations.get("frame_local_instances")
+        num_hands = predictions["hand_visible"].shape[-1] if "hand_visible" in predictions else 0
+        hand_ids = None
+        if num_hands and "hand_instance_ids" in annotations:
+            hand_ids = annotations["hand_instance_ids"][index].to(visibility.device)
         slots, tracks = match_entities(
             clip,
             targets,
             weights,
             reserved=reserved,
+            num_hands=num_hands,
+            hand_ids=hand_ids,
             frame_local=frame_local is not None and bool(frame_local[index]),
         )
         matched_ids = targets.instance_ids[tracks]
@@ -188,6 +198,7 @@ def compute_entity_loss(
                     forecast_targets,
                     weights,
                     reserved=reserved,
+                    num_hands=num_hands,
                     slot_valid=forecast_slots_valid[index]
                     if forecast_slots_valid is not None
                     else torch.ones_like(visibility, dtype=torch.bool),
@@ -245,6 +256,9 @@ def compute_entity_loss(
                 )
                 future_counts["contact"] = future_counts.get("contact", 0) + len(contacts)
         known = positive | targets.exhaustive[:, None]
+        if hand_ids is not None:
+            # Unknown sides and missing annotations are never negative supervision.
+            known[:, :num_hands] |= targets.available[:, None] & (hand_ids == 0)
         if targets.track_absent is not None:
             known[:, known_slots] |= targets.track_absent[:, known_ids]
         sums["visibility"] = sums["visibility"] + F.binary_cross_entropy_with_logits(
@@ -258,6 +272,20 @@ def compute_entity_loss(
         valid = targets.pixel_valid[frames]
         mask_logits = clip["mask_logits"][frames, slots[matches]].float()
         masks = targets.masks[frames, tracks[matches]].float()
+        if "entity_class_logits" in predictions and "semantic_map" in annotations:
+            logits = predictions["entity_class_logits"][index, frames, slots[matches]].float()
+            # VISOR assigns one category per frame-local polygon instance.
+            pixels = masks.flatten(1).argmax(dim=-1, keepdim=True)
+            semantic = annotations["semantic_map"][index].to(visibility.device)
+            classes = semantic[frames].flatten(1).gather(1, pixels).squeeze(1).long()
+            labeled = (slots[matches] >= num_hands) & (classes >= 0)
+            if labeled.any():
+                if (classes[labeled] >= logits.shape[-1]).any():
+                    raise ValueError("Set entity_num_classes above the highest object class_id.")
+                loss = F.cross_entropy(logits[labeled], classes[labeled], reduction="sum")
+                key = "entity_category"
+                future_sums[key] = future_sums.get(key, zero) + loss
+                future_counts[key] = future_counts.get(key, 0) + int(labeled.sum())
         bce = F.binary_cross_entropy_with_logits(mask_logits, masks, reduction="none")
         sums["mask_bce"] = (
             sums["mask_bce"]
@@ -288,8 +316,8 @@ def compute_entity_loss(
             total = total + components[name] * getattr(
                 future_config, name.removeprefix("future_") + "_weight"
             )
-        elif name == "contact":
-            total = total + weights.contact * components[name]
+        elif name in {"contact", "entity_category"}:
+            total = total + getattr(weights, name) * components[name]
     return EntityLoss(
         total,
         components,

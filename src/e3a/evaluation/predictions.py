@@ -53,6 +53,10 @@ def prediction_records(
     contacts = outputs.get("contact_logits")
     destinations = contacts[index].argmax(dim=-1).cpu() if contacts is not None else None
     detected, boxes, scores = detected.cpu(), boxes.cpu(), scores.cpu()
+    hand_count = outputs["hand_visible"].shape[-1] if "hand_visible" in outputs else 0
+    classes = outputs.get("entity_class_logits")
+    if classes is not None:
+        classes = classes[index].argmax(dim=-1).cpu()
     window_cutoff = batch["cutoff_sec"][index].item()
     for frame, slots in enumerate(detected):
         if new_frames is not None and not new_frames[frame]:
@@ -69,6 +73,14 @@ def prediction_records(
                 strict=True,
             )
         ]
+        for entity in entities:
+            slot = entity["slot"]
+            if hand_count:
+                entity["role"] = (
+                    ("left_hand", "right_hand")[slot] if slot < hand_count else "object"
+                )
+            if classes is not None and slot >= hand_count:
+                entity["class_id"] = classes[frame, slot].item()
         record = {
             "sequence_id": batch["sequence_id"][index],
             "frame_index": batch["frame_indices"][index, frame].item(),
@@ -88,6 +100,11 @@ def prediction_records(
                     "verb": forecast.verb.removeprefix(prefix),
                     "top_verbs": tuple(label.removeprefix(prefix) for label in forecast.top_verbs),
                 }
+                if hand_count:
+                    record["forecast"]["target_slot"] = forecast.target_slot
+                    record["forecast"]["grounded_verb"] = forecast.grounded_verb.removeprefix(
+                        prefix
+                    )
                 if forecast.top_nouns:
                     record["forecast"].update(
                         top_nouns=forecast.top_nouns,
@@ -111,6 +128,8 @@ def prediction_records(
             for entity, destination in zip(
                 entities, destinations[frame, keep].tolist(), strict=True
             ):
+                if hand_count and entity["slot"] >= hand_count:
+                    continue
                 entity["contact"] = (
                     {"target_slot": destination}
                     if destination < len(slots)

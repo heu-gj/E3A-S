@@ -164,3 +164,35 @@ class ContactMetrics:
             "contact_matched": self.matched,
             "contact_recall": self.hits / self.labels if self.labels else None,
         }
+
+
+@dataclass
+class HandMetrics:
+    """Score the designated side, without giving credit for an object or the other hand."""
+
+    visible: int = 0
+    absent: int = 0
+    mask_hits: int = 0
+    false_positives: int = 0
+
+    def update(self, masks, detected, targets, hand_ids, threshold):
+        hand_ids = hand_ids.to(masks.device)
+        absent = targets.available[:, None] & (hand_ids == 0)
+        self.absent += int(absent.sum())
+        self.false_positives += int((absent & detected[:, :2]).sum())
+        matches = (hand_ids[:, :, None] == targets.instance_ids) & targets.visible[:, None, :]
+        frames, sides, tracks = torch.where(matches)
+        if frames.numel():
+            self.visible += frames.numel()
+            prediction = masks[frames, sides] & targets.pixel_valid[frames]
+            truth = targets.masks[frames, tracks]
+            iou = (prediction & truth).sum((-1, -2)) / (prediction | truth).sum((-1, -2))
+            self.mask_hits += int((detected[frames, sides] & (iou >= threshold)).sum())
+
+    def compute(self):
+        return {
+            "hand_visible_count": self.visible,
+            "hand_absent_count": self.absent,
+            "hand_mask_recall": self.mask_hits / self.visible if self.visible else None,
+            "hand_absent_fpr": self.false_positives / self.absent if self.absent else None,
+        }

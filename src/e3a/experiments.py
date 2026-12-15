@@ -200,6 +200,7 @@ def geometry_memory_ablation(config: RunConfig) -> dict[str, RunConfig]:
             model=replace(
                 config.model,
                 memory=replace(config.model.memory, enabled=memory),
+                entity_pair_bias=geometry and config.model.entity_pair_bias,
                 forecast_pair_motion=geometry and config.model.forecast_pair_motion,
                 geometry=replace(
                     config.model.geometry,

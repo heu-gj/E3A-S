@@ -51,7 +51,9 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
     if data.source in {"visor", "epic_visor"}:
         if data.paired_windows:
             raise ValueError("VISOR manual masks supply frame-level instances for E3A.")
-        return VISORDataset(data, split, sequence_ids)
+        return VISORDataset(
+            data, split, sequence_ids, separate_hands=bool(config.model.num_hand_queries)
+        )
     if data.source == "egoexo_correspondence" and data.paired_windows:
         raise ValueError("Synchronized camera views are grouped within one observation window.")
     if data.source in {"egoexo_relations", "egoexo_correspondence"}:

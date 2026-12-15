@@ -1,0 +1,246 @@
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import torch
+
+from e3a import E3A
+from e3a.checkpoint import checkpoint_model_config, model_metadata
+from e3a.config import EntityLossConfig, ModelConfig, load_config
+from e3a.data.datasets.visor import _hand_ids
+from e3a.data.entity_targets import build_entity_targets
+from e3a.data.loader import build_dataset
+from e3a.evaluation.metrics import HandMetrics
+from e3a.models.entity_interaction import EntityInteraction
+from e3a.models.heads.anticipation import AnticipationHead
+from e3a.training.losses import compute_entity_loss
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_temporal_update_connects_frames_without_mixing_batch_items():
+    torch.manual_seed(11)
+    layer = EntityInteraction(8, 8, 2, temporal=True)
+    tokens = torch.randn(2, 3, 6, 8, requires_grad=True)
+    slots = torch.randn(2, 3, 4, 8)
+    _, out = layer(tokens, slots, 2, write_scene_registers=False)
+    out[0, -1].square().sum().backward()
+    assert tokens.grad[0, 0].abs().sum() > 0
+    assert tokens.grad[1].count_nonzero() == 0
+
+
+def test_occluded_object_remains_a_candidate_but_hands_never_are():
+    torch.manual_seed(12)
+    head = AnticipationHead(8, 3, 2, num_nouns=4, readout_heads=2, hand_slots=2)
+    features = torch.randn(1, 3, 4, 8, requires_grad=True)
+    logits = torch.full((1, 3, 4), 8.0)
+    logits[:, -1, 2] = -torch.inf
+    for training in (True, False):
+        out = head.train(training)(features, logits)
+        probs = out["future_target_logits"].softmax(-1)
+        assert probs[0, :2].sum() == 0 and probs[0, 2] > 0
+        assert probs[0, -1] > 0
+    out["future_verb_logits"][0, 2].sum().backward()
+    assert features.grad[0, 0, 2].abs().sum() > 0
+    assert features.grad[0, -1, 2].count_nonzero() == 0
+    invisible = head(features, torch.full_like(logits, -20.0))
+    assert invisible["future_target_logits"].softmax(-1)[0, -1] == 1
+    empty = head(features, logits, frame_valid=torch.zeros_like(logits, dtype=torch.bool))
+    assert empty["future_target_logits"].softmax(-1)[0, -1] == 1
+    assert torch.isfinite(empty["future_noun_logits"]).all()
+
+
+def test_fixed_side_matching_missing_masks_and_object_categories():
+    ids = torch.tensor([[[[1, 2], [3, 0]], [[4, 0], [0, 0]], [[-1, -1], [-1, -1]]]])
+    ann = {
+        "instance_map": ids,
+        "pixel_valid": ids >= 0,
+        "mask_available": torch.tensor([[True, True, False]]),
+        "frame_local_instances": torch.tensor([True]),
+        "hand_instance_ids": torch.tensor([[[3, 1], [0, -1], [-1, -1]]]),
+        "semantic_map": torch.tensor([[[[301, 2], [300, 0]], [[1, 0], [0, 0]], [[-1] * 2] * 2]]),
+    }
+    # Intentionally make each hand query prefer the wrong side.
+    masks = torch.full((1, 3, 3, 2, 2), -3.0)
+    masks[0, 0, 0, 0, 0] = masks[0, 0, 1, 1, 0] = 3
+    vis = torch.zeros(1, 3, 3, requires_grad=True)
+    pred = {
+        "hand_visible": vis[:, :, :2] > 0,
+        "visibility_logits": vis,
+        "mask_logits": masks,
+        "boxes_cxcywh": torch.full((1, 3, 3, 4), 0.5),
+        "entity_class_logits": torch.zeros(1, 3, 3, 3, requires_grad=True),
+    }
+    loss = compute_entity_loss(pred, ann, EntityLossConfig())
+    targets, slots = loss.reservations[0]
+    assert dict(zip(targets.tolist(), slots.tolist())) == {1: 1, 2: 2, 3: 0, 4: 2}
+    assert loss.visibility_observations == 5
+    assert loss.future_counts["entity_category"] == 2
+    loss.total.backward()
+    assert vis.grad[0, 1, 0] > 0 and vis.grad[0, 1, 1] == 0
+    assert vis.grad[0, 2].count_nonzero() == 0
+    metrics = HandMetrics()
+    metrics.update(
+        masks[0] > 0,
+        vis[0] >= 0,
+        build_entity_targets(ann, 0, "cpu"),
+        ann["hand_instance_ids"][0],
+        0.5,
+    )
+    assert metrics.compute()["hand_mask_recall"] == 0
+    assert metrics.compute()["hand_absent_fpr"] == 1
+    assert _hand_ids([{"name": "glove", "on_which_hand": "right"}], 5, True) == [0, 6]
+    assert _hand_ids([], 0, False) == [-1, -1]
+    assert _hand_ids([{"name": "hand"}], 0, True) == [-1, -1]
+
+
+def test_unified_rejects_slot_remapping_and_restores_legacy_config():
+    config = ModelConfig(num_hand_queries=2, forecast_last_query=True, forecast_align_slots=True)
+    with pytest.raises(ValueError, match="slot remapping"):
+        E3A(config)
+    with pytest.raises(ValueError, match="hand queries"):
+        E3A(ModelConfig(num_entity_queries=2, num_hand_queries=2))
+    old = model_metadata(ModelConfig())
+    for key in (
+        "num_hand_queries",
+        "forecast_last_query",
+        "entity_temporal_attention",
+        "entity_pair_bias",
+        "entity_num_classes",
+    ):
+        old.pop(key)
+    assert checkpoint_model_config(config, {"model_config": old}) == ModelConfig()
+
+
+@pytest.fixture
+def unified_clip(tmp_path, monkeypatch):
+    monkeypatch.setenv("EPIC_RGB_ROOT", str(tmp_path))
+    monkeypatch.setenv("EPIC_ANNOTATIONS", str(tmp_path))
+    monkeypatch.setenv("VISOR_ROOT", str(tmp_path))
+    monkeypatch.delenv("VGGT_OMEGA_CHECKPOINT", raising=False)
+    (tmp_path / "EPIC_100_video_info.csv").write_text("video_id,fps\nP01_01,4\n")
+    (tmp_path / "EPIC_100_train.csv").write_text(
+        "video_id,narration_id,start_timestamp,stop_timestamp,verb_class,noun_class\n"
+        "P01_01,clip,00:00:05.10,00:00:06,2,5\n"
+    )
+    video = tmp_path / "P01/videos/P01_01.MP4"
+    video.parent.mkdir(parents=True)
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 4, (64, 64))
+    if not writer.isOpened():
+        pytest.skip("mp4v encoder not available")
+    for i in range(24):
+        writer.write(np.full((64, 64, 3), 10 * i, dtype=np.uint8))
+    writer.release()
+    root = tmp_path / "GroundTruth-SparseAnnotations"
+    frames = root / "rgb_frames/train/P01/P01_01"
+    frames.mkdir(parents=True)
+    labels = root / "annotations/train"
+    labels.mkdir(parents=True)
+    name = "P01_01_frame_0000000017.jpg"
+    assert cv2.imwrite(str(frames / name), np.zeros((64, 64, 3), np.uint8))
+    (tmp_path / "frame_mapping.json").write_text(json.dumps({"P01_01": {name: name}}))
+    row = {
+        "image": {"name": name},
+        "annotations": [
+            {
+                "id": "a",
+                "name": "left hand",
+                "in_contact_object": "b",
+                "class_id": 300,
+                "segments": [[[1, 1], [10, 1], [1, 10]]],
+            },
+            {"id": "b", "name": "cup", "class_id": 5, "segments": [[[13, 13], [45, 13], [13, 45]]]},
+        ],
+    }
+    (labels / "P01_01.json").write_text(json.dumps({"video_annotations": [row]}))
+    return load_config(
+        ROOT / "configs",
+        overrides=[
+            "experiment=epic_unified",
+            "device=cpu",
+            "model.backbone_autocast=false",
+            "data.image_size=[64,64]",
+            "data.visor_exhaustive_hands=true",
+        ],
+    )
+
+
+def test_original_mp4_and_exact_visor_alignment(unified_clip):
+    sample = build_dataset(unified_clip, "train")[0]
+    assert sample["frame_indices"].tolist() == list(range(3, 18, 2))
+    assert sample["cutoff_sec"].item() == 4
+    assert sample["protocol_cutoff_sec"] == pytest.approx(4.1)
+    assert sample["rgb"][-1].mean().item() == pytest.approx(160 / 255, abs=0.03)
+    assert sample["annotations"]["mask_available"].tolist() == [False] * 7 + [True]
+    assert sample["annotations"]["hand_instance_ids"].tolist() == [[-1, -1]] * 7 + [[1, 0]]
+
+
+def test_end_to_end_unified_training_with_narrow_omega(unified_clip, monkeypatch, tmp_path):
+    from e3a.data.loader import build_dataloader
+    from e3a.evaluation.loop import evaluate
+    from e3a.experiments import anticipation_targets
+    from e3a.training.loop import train_epoch
+
+    monkeypatch.syspath_prepend(str(ROOT / "third_party/vggt-omega"))
+    from vggt_omega.models import VGGTOmega
+
+    # Exercise the repository's real patch, register, camera and dense paths on CPU.
+    original = VGGTOmega.__init__
+
+    def narrow(self, *, autocast):
+        original(self, embed_dim=64, autocast=autocast)
+
+    monkeypatch.setattr(VGGTOmega, "__init__", narrow)
+    torch.manual_seed(3)
+    cfg = unified_clip
+    cfg.model.action_labels = ["1", "2"]
+    cfg.model.noun_labels = ["4", "5"]
+    cfg.model.entity_num_classes = 6
+    model = E3A(cfg.model)
+    model.backbone.requires_grad_(False)
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=1e-4)
+    loader = build_dataloader(cfg, split="train")
+    batch = next(iter(loader))
+    times = batch["frame_timestamps_sec"]
+    with pytest.raises(ValueError, match="Protocol cutoff"):
+        model(batch["rgb"], times, protocol_cutoff_sec=times[:, -2])
+    out, memory = model(batch["rgb"], times)
+    assert memory is None and model.forecast_history is None
+    assert out["entity_tokens"].shape == (1, 8, 34, 256)
+    assert out["hand_visible"].shape == (1, 8, 2)
+    assert out["entity_centers_3d"].shape == (1, 8, 34, 3)
+    assert out["future_target_logits"].shape == (1, 35)
+    del out
+    result = train_epoch(
+        model,
+        loader,
+        optimizer,
+        cfg.training,
+        torch.device("cpu"),
+        anticipation_targets=anticipation_targets(cfg, cfg.model, None),
+        anticipation_config=cfg.anticipation,
+    )
+    for key in ("future_action", "entity_category", "visibility", "contact"):
+        assert np.isfinite(result.losses[key])
+    for block in model.entity_interactions.values():
+        assert block.temporal.self_attn.in_proj_weight.grad.abs().sum() > 0
+    assert model.anticipation_head.readout.query.grad.abs().sum() > 0
+    assert all(p.grad is None or p.grad.isfinite().all() for p in model.parameters())
+
+    output_path = tmp_path / "predictions.jsonl"
+    metrics = evaluate(
+        model,
+        loader,
+        cfg.evaluation,
+        torch.device("cpu"),
+        output_path,
+        anticipation_targets=anticipation_targets(cfg, cfg.model, None),
+    ).metrics
+    assert metrics["hand_visible_count"] == metrics["hand_absent_count"] == 1
+    assert metrics["epic_dataset_annotated_frame_occurrences"] == 1
+    records = [json.loads(row) for row in output_path.read_text().splitlines()]
+    assert len(records) == 8
+    assert records[-1]["forecast"]["target_slot"] not in [0, 1]
+    assert all("role" in entity for record in records for entity in record["entities"])

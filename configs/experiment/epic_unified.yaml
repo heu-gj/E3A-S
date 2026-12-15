@@ -1,0 +1,30 @@
+# @package _global_
+defaults:
+  - epic_rgb_anticipation
+  - _self_
+
+device: cuda
+data:
+  image_size: [288, 512]
+  # Set true only for manual frames where both visible hands are annotated.
+  visor_exhaustive_hands: false
+model:
+  backbone_checkpoint: ${oc.env:VGGT_OMEGA_CHECKPOINT,null}
+  backbone_autocast: true
+  num_entity_queries: 34
+  num_hand_queries: 2
+  entity_dim: 256
+  entity_temporal_attention: true
+  entity_pair_bias: true
+  forecast_last_query: true
+  # No final-frame remapping, second temporal stack or duplicate motion features.
+  forecast_layers: 0
+  forecast_align_slots: false
+  forecast_pair_motion: false
+  geometry:
+    enabled: true
+    use_hints: true
+  memory:
+    enabled: false
+  predict_contact: true
+output_dir: outputs/epic_unified

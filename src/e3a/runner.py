@@ -101,6 +101,7 @@ def _comparable_contract(contract):
     sources = {}
     for name, source in contract.get("source_data", {}).items():
         source = {
+            "visor_exhaustive_hands": False,
             "epic_rgb_root": None,
             "epic_sample_period_sec": 0.5,
             "epic_use_visor_train_only": False,
@@ -120,6 +121,11 @@ def _comparable_contract(contract):
             "segmentation": asdict(ActionSegmentationConfig()),
             **contract["optimization_protocol"],
         }
+        if "loss" in contract["optimization_protocol"]:
+            comparable["optimization_protocol"]["loss"] = {
+                "entity_category": 1.0,
+                **contract["optimization_protocol"]["loss"],
+            }
         anticipation = comparable["optimization_protocol"].get("anticipation")
         if anticipation is not None:
             legacy_weight = (
@@ -173,6 +179,15 @@ def train(
         name: build_dataloader(source, split="train") for name, source in configs.items()
     }
     architecture, namespaces = resolve_model_config(config, configs, train_loaders)
+    if architecture.num_hand_queries and all(
+        getattr(loader.dataset, "coverage", {}).get("annotated_frame_occurrences") == 0
+        for loader in train_loaders.values()
+    ):
+        warnings.warn(
+            "No aligned VISOR masks in training. Action labels alone do not supervise "
+            "left/right hand identity or instance segmentation. Check VISOR_ROOT.",
+            stacklevel=2,
+        )
     config = replace(config, model=architecture)
     contract = _training_contract(config, configs)
 

@@ -14,7 +14,7 @@ from ..data.entity_targets import build_entity_targets
 from ..models.episode import forecast_slot_valid, forward_window, remember_frame_ids
 from .action_segmentation import ActionSegmentationEvaluator
 from .anticipation import AnticipationMetrics, decode_forecasts
-from .metrics import ContactMetrics, CrossViewMetrics, EntityMetrics, match_track_slots
+from .metrics import ContactMetrics, CrossViewMetrics, EntityMetrics, HandMetrics, match_track_slots
 from .predictions import prediction_records, prediction_writer
 
 
@@ -116,6 +116,7 @@ def evaluate(
     stats = EntityMetrics()
     future_stats = AnticipationMetrics()
     contacts = ContactMetrics()
+    hands = HandMetrics()
     cross_view = CrossViewMetrics()
     segmentation = None
     segmentation_path = submission_path = None
@@ -253,6 +254,14 @@ def evaluate(
                         batch["view_indices"][index].to(device),
                         config.iou_threshold,
                     )
+                if "hand_visible" in outputs and "hand_instance_ids" in batch["annotations"]:
+                    hands.update(
+                        masks[index],
+                        detected[index],
+                        targets,
+                        batch["annotations"]["hand_instance_ids"][index],
+                        config.iou_threshold,
+                    )
                 if "contact_logits" in outputs and "contacts" in batch["annotations"]:
                     contacts.update(
                         outputs["contact_logits"][index],
@@ -371,6 +380,8 @@ def evaluate(
 
     metrics = {"windows": windows, **stats.compute(), **segmentation_metrics}
     metrics.update(cross_view.compute())
+    if getattr(getattr(model, "config", None), "num_hand_queries", 0):
+        metrics.update(hands.compute())
     if getattr(getattr(model, "config", None), "predict_contact", False):
         metrics.update(contacts.compute())
     if anticipation_targets is not None:

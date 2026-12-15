@@ -26,6 +26,8 @@ class E3AStream:
         "mask_logits",
         "boxes_cxcywh",
         "visibility_logits",
+        "hand_visible",
+        "entity_class_logits",
         "entity_observed",
         "entity_centers_3d",
         "entity_center_valid",

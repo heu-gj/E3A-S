@@ -2,6 +2,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from ...geometry.motion import pair_features as _pair_features
+
 
 def _slot_weights(dense: Tensor, masks: Tensor, visibility: Tensor) -> Tensor:
     """Map observed slots onto the final frame's order using mask-pooled VGGT features."""
@@ -21,26 +23,6 @@ def _slot_weights(dense: Tensor, masks: Tensor, visibility: Tensor) -> Tensor:
     slots = visibility.shape[-1]
     anchor = torch.eye(slots, device=history.device, dtype=history.dtype)
     return torch.cat((history, anchor.expand(history.shape[0], 1, -1, -1)), dim=1)
-
-
-def _pair_features(centers: Tensor, valid: Tensor, timestamps: Tensor) -> Tensor:
-    """Directed 3D offsets, distance and closing speed in units of window scale."""
-    centers = centers.float().masked_fill(~valid.unsqueeze(-1), 0)
-    radii = centers.detach().norm(dim=-1).masked_fill(~valid, torch.nan)
-    scale = radii.flatten(1).nanmedian(dim=1).values.nan_to_num(nan=1.0).clamp_min(1e-6)
-    points = centers / scale[:, None, None, None]
-    delta = points.unsqueeze(-3) - points.unsqueeze(-2)
-    distance = delta.norm(dim=-1)
-    neighbors = ~torch.eye(valid.shape[-1], device=valid.device, dtype=torch.bool)
-    pairs = valid.unsqueeze(-1) & valid.unsqueeze(-2) & neighbors
-    elapsed = timestamps.diff(dim=1).float()[..., None, None]
-    moving = pairs[:, 1:] & pairs[:, :-1] & (elapsed > 0)
-    speed = -distance.diff(dim=1) / elapsed.clamp_min(1e-6)
-    speed = F.pad(speed.masked_fill(~moving, 0), (0, 0, 0, 0, 1, 0))
-    moving = F.pad(moving, (0, 0, 0, 0, 1, 0))
-    scalar = torch.stack((distance.tanh(), speed.tanh(), moving.float()), dim=-1)
-    features = torch.cat((delta.tanh(), scalar), dim=-1)
-    return features.masked_fill(~pairs[..., None], 0)
 
 
 class ForecastHistory(nn.Module):

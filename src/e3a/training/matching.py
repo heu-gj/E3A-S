@@ -16,6 +16,8 @@ def match_entities(
     reserved: tuple[Tensor, Tensor] | None = None,
     *,
     frame_local: bool = False,
+    num_hands: int = 0,
+    hand_ids: Tensor | None = None,
     slot_valid: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Assign each labeled track to one slot for the entire observation window."""
@@ -27,6 +29,8 @@ def match_entities(
     eligible = torch.zeros_like(cost, dtype=torch.bool) if slot_valid is not None else None
     frame_slots, frame_tracks = [], []
 
+    if num_hands and hand_ids is not None and not frame_local:
+        raise ValueError("Hand IDs must use frame-local VISOR annotations.")
     for frame, visible in enumerate(targets.visible):
         if not visible.any():
             continue
@@ -56,9 +60,20 @@ def match_entities(
             + weights.visibility * visibility
         )
         if frame_local:
-            slots, tracks = linear_sum_assignment(frame_cost.cpu().numpy())
-            frame_slots.append(torch.as_tensor(slots, device=logits.device))
-            frame_tracks.append(torch.where(visible)[0][tracks])
+            tracks = torch.where(visible)[0]
+            # Reserve fixed left/right rows before solving the rectangular object problem.
+            if num_hands and hand_ids is not None:
+                ids = targets.instance_ids[tracks]
+                fixed = hand_ids[frame, :, None] == ids[None]
+                hand_slots, hand_tracks = torch.where(fixed)
+                frame_slots.append(hand_slots)
+                frame_tracks.append(tracks[hand_tracks])
+                objects = ~fixed.any(dim=0)
+                frame_cost = frame_cost[:, objects]
+                tracks = tracks[objects]
+            rows, columns = linear_sum_assignment(frame_cost[num_hands:].cpu().numpy())
+            frame_slots.append(torch.as_tensor(rows, device=logits.device) + num_hands)
+            frame_tracks.append(tracks[columns])
         else:
             if slot_valid is not None:
                 usable = slot_valid[frame, :, None]
@@ -74,6 +89,7 @@ def match_entities(
     counts = targets.visible.sum(dim=0) if observations is None else observations
     cost = cost / counts.clamp_min(1)
     free = torch.ones(num_slots, dtype=torch.bool, device=logits.device)
+    free[:num_hands] = False
     new = torch.ones(num_tracks, dtype=torch.bool, device=logits.device)
     fixed_slots = fixed_tracks = torch.empty(0, dtype=torch.long, device=logits.device)
     if reserved is not None:
