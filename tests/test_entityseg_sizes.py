@@ -48,6 +48,11 @@ def test_exif_and_quarantine(tmp_path):
     rgb = ds[0]["rgb"]
     assert rgb.shape == (1, 3, 32, 16)
     assert rgb[0, 0, 3, 3] > 0.9 and rgb[0, 0, -4, 3] < 0.1
+    fitted = EntitySegDataset(tmp_path, "train", (32, 64))[0]
+    assert (fitted["rgb"][..., 24:40] == rgb).all()
+    valid = fitted["annotations"]["pixel_valid"]
+    assert valid[..., 24:40].all() and valid.sum() == 32 * 16
+    assert (fitted["annotations"]["instance_map"][~valid] == -1).all()
 
 
 def test_oversize_isolation(tmp_path, monkeypatch):

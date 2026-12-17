@@ -476,3 +476,13 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
     assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
     assert counts["epic"]["future_action"] == 1
     assert result.validations["entity"].metrics["visible_targets"] == 1
+
+
+def test_letterbox_mp4_visor_alignment(unified_clip):
+    reference = build_dataset(unified_clip, "train")[0]
+    unified_clip.data.image_size = [64, 96]
+    fitted = build_dataset(unified_clip, "train")[0]
+    torch.testing.assert_close(fitted["rgb"], torch.nn.functional.pad(reference["rgb"], (16, 16)))
+    for key, value in (("instance_map", -1), ("semantic_map", -1), ("pixel_valid", False)):
+        expected = torch.nn.functional.pad(reference["annotations"][key], (16, 16), value=value)
+        torch.testing.assert_close(fitted["annotations"][key], expected)

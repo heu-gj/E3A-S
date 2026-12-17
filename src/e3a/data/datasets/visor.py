@@ -14,7 +14,7 @@ from torch.utils.data import Dataset
 
 from ...config import DataConfig
 from ..grounding import Grounding, read_links, resolve_grounding
-from ..video import read_frames, video_info
+from ..video import Letterbox, read_frames_with_layout, video_info
 from .hoi4d_annotations import ActionSegment
 
 
@@ -457,10 +457,10 @@ class VISORDataset(Dataset):
         decoded = None
         if media.suffix.lower() == ".mp4":
             # The official index starts at one, OpenCV video positions at zero.
-            decoded = read_frames(
+            decoded, layout = read_frames_with_layout(
                 media,
                 [frame.index - 1 for frame in window.frames],
-                self.image_size or video_info(media)[2],
+                self.image_size,
             )
         for position, frame in enumerate(window.frames):
             if decoded is None:
@@ -469,8 +469,8 @@ class VISORDataset(Dataset):
                     raise OSError(f"Could not decode RGB: {frame.path}")
                 source = image.shape[:2]
                 size = self.image_size or source
-                if size != source:
-                    image = cv2.resize(image, size[::-1], interpolation=cv2.INTER_AREA)
+                layout = Letterbox(source, size)
+                image = layout.transform(image)
                 rgbs.append(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
             else:
                 size = decoded.shape[1:3]
@@ -487,7 +487,8 @@ class VISORDataset(Dataset):
                     # Polygons use the VISOR image grid, which can differ from the EPIC JPEG.
                     with Image.open(annotation_image) as annotated:
                         source = (annotated.height, annotated.width)
-                ids, semantic = _labels(objects, size, source)
+                ids, semantic = _labels(objects, layout.content, source)
+                ids, semantic = layout.pad(ids, -1), layout.pad(semantic, -1)
                 ignored = []
                 hand_ids.append(_hand_ids(objects, offset, self.exhaustive_hands, ignore=ignored))
                 ids[ids > 0] += offset

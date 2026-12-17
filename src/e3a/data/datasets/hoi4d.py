@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import Dataset
 
 from ..action_segmentation import IGNORE_ACTION, SegmentationRecording
-from ..video import read_frames, video_info
+from ..video import Letterbox, read_frames, video_info
 from ..windows import sample_observation_windows
 from .hoi4d_annotations import ActionSegment, read_action_annotation, read_motion_mask
 
@@ -120,8 +120,7 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
                 matrix = np.load(intrinsics_path, allow_pickle=False).astype(np.float32)
                 if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
                     raise ValueError(f"Invalid HOI4D camera intrinsics: {intrinsics_path}")
-                matrix[0] *= target_size[1] / source_size[1]
-                matrix[1] *= target_size[0] / source_size[0]
+                matrix = Letterbox(source_size, target_size).intrinsics(matrix)
                 intrinsics = torch.from_numpy(matrix)
 
             segments, duration = read_action_annotation(annotation_dir / "action/color.json")

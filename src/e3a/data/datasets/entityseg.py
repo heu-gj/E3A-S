@@ -13,6 +13,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from ..video import Letterbox
+
 GROUPS = ("entity_01_11580", "entity_02_11598", "entity_03_10049")
 INDEX = "entityseg-v2.sqlite"
 MAX_PIXELS = 80_000_000
@@ -71,7 +73,7 @@ def _read_rgb(path, expected):
         with Image.open(path) as image:
             corrected = ImageOps.exif_transpose(image)
             if corrected.size == expected:
-                return np.asarray(corrected.convert("RGB"))
+                return np.array(corrected.convert("RGB"))
     if action == "raw":
         rgb = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
         if rgb is not None and rgb.shape[:2] == expected[::-1]:
@@ -226,17 +228,20 @@ class EntitySegDataset(Dataset):
         path = self.root / "images" / name
         rgb = _read_rgb(path, (w, h))
         height, width = self.size or (h, w)
-        rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
+        layout = Letterbox((h, w), (height, width))
+        rgb = layout.transform(rgb)
         rgb = torch.from_numpy(rgb).permute(2, 0, 1)
-        ids = np.zeros((height, width), dtype=np.int32)
+        ids = np.zeros(layout.content, dtype=np.int32)
         rows = self.db.execute(
             "SELECT counts,ignored FROM masks WHERE img=? ORDER BY rowid", (key,)
         )
         for i, (counts, ignored) in enumerate(rows, 1):
             mask = coco.decode({"size": [h, w], "counts": counts})
-            inside = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST_EXACT) != 0
+            inside = (
+                cv2.resize(mask, layout.content[::-1], interpolation=cv2.INTER_NEAREST_EXACT) != 0
+            )
             ids[inside] = np.where((ids[inside] == 0) & (not ignored), i, -1)
-        masks = torch.from_numpy(ids)[None]
+        masks = torch.from_numpy(layout.pad(ids, -1))[None]
         return {
             "sequence_id": name,
             "rgb": rgb[None].float() / 255,

@@ -7,6 +7,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from ..video import Letterbox
+
 # Official 2D motion-mask part colors and the existing E3A part grouping.
 # Instance IDs are local annotation groups, with no guarantee of persistent identity.
 _PART_LABELS = {
@@ -107,9 +109,10 @@ def read_motion_mask(
     if path.parent.name == "shift_mask" and (parts < 0).any() and not (parts > 0).any():
         raise ValueError(f"No recognized HOI4D foreground colors in {path}. Check mask encoding.")
 
-    if source_size != image_size:
-        height, width = image_size
-        resized = cv2.resize(parts, (width, height), interpolation=cv2.INTER_NEAREST)
+    layout = Letterbox(source_size, image_size)
+    if source_size != layout.content:
+        height, width = layout.content
+        resized = cv2.resize(parts, (width, height), interpolation=cv2.INTER_NEAREST_EXACT)
         source_height, source_width = source_size
         shrink_size = (min(width, source_width), min(height, source_height))
         if shrink_size != (source_width, source_height):
@@ -117,10 +120,12 @@ def read_motion_mask(
                 (parts < 0).astype(np.float32), shrink_size, interpolation=cv2.INTER_AREA
             )
             if shrink_size != (width, height):
-                unknown = cv2.resize(unknown, (width, height), interpolation=cv2.INTER_NEAREST)
+                unknown = cv2.resize(
+                    unknown, (width, height), interpolation=cv2.INTER_NEAREST_EXACT
+                )
             resized[unknown > 0] = -1
         parts = resized
 
     table = np.asarray((*labels, (-1, -1)), dtype=np.int16)
-    semantic, instance = table[parts].transpose(2, 0, 1)
+    semantic, instance = table[layout.pad(parts, -1)].transpose(2, 0, 1)
     return semantic, instance

@@ -57,7 +57,9 @@ def test_unknown_mask_color_remains_invalid_after_downsampling(tmp_path):
     assert semantic.tolist() == [[-1, 0], [0, 2]]
     assert instances.tolist() == [[-1, 0], [0, 1]]
     _, mixed_scale_instances = read_motion_mask(path, "C20", (4, 4), (2, 8))
-    assert mixed_scale_instances.tolist() == [[0, 0, -1, -1, 0, 0, 0, 0], [0, 0, 0, 0, 1, 1, 1, 1]]
+    np.testing.assert_array_equal(
+        mixed_scale_instances, np.pad(instances, ((0, 0), (3, 3)), constant_values=-1)
+    )
     assert read_motion_mask(tmp_path / "00001.png", "C20", (4, 4), (2, 2)) is None
 
 
@@ -113,3 +115,14 @@ def test_shift_mask_fallback_and_palette(tmp_path):
         read_motion_mask(path, "C1", (2, 2), (2, 2))
     Image.new("RGB", (2, 2)).save(primary / path.name)
     assert motion_mask_dir(tmp_path) == primary
+
+
+def test_letterbox_intrinsics_and_depth():
+    from e3a.data.video import Letterbox
+
+    layout = Letterbox((6, 12), (9, 8))
+    depth = layout.transform(np.full((6, 12), 3000, np.uint16), discrete=True)
+    np.testing.assert_array_equal(depth, np.pad(np.full((4, 8), 3000), ((2, 3), (0, 0))))
+    matrix = np.array([[9.0, 0, 6], [0, 9, 3], [0, 0, 1]])
+    np.testing.assert_allclose(layout.intrinsics(matrix), [[6, 0, 4], [0, 6, 4], [0, 0, 1]])
+    assert Letterbox((1080, 1920), (432, 768)).content == (432, 768)

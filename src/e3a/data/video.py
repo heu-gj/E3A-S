@@ -1,9 +1,59 @@
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+
+@dataclass(frozen=True)
+class Letterbox:
+    """Shared RGB, depth and annotation geometry. Sizes are (height, width)."""
+
+    source: tuple[int, int]
+    canvas: tuple[int, int]
+
+    @property
+    def content(self):
+        h, w = self.source
+        height, width = self.canvas
+        scale = min(height / h, width / w)
+        return max(1, round(h * scale)), max(1, round(w * scale))
+
+    @property
+    def region(self):
+        h, w = self.content
+        top, left = (self.canvas[0] - h) // 2, (self.canvas[1] - w) // 2
+        return slice(top, top + h), slice(left, left + w)
+
+    def pad(self, image, value=0):
+        if image.shape[:2] != self.content:
+            raise ValueError("Image dimensions differ from fitted content")
+        if self.content == self.canvas:
+            return image
+        out = np.full((*self.canvas, *image.shape[2:]), value, dtype=image.dtype)
+        out[self.region] = image
+        return out
+
+    def transform(self, image, *, discrete=False):
+        if image.shape[:2] != self.content:
+            method = (
+                cv2.INTER_NEAREST_EXACT
+                if discrete
+                else (cv2.INTER_AREA if self.content[0] < image.shape[0] else cv2.INTER_LINEAR)
+            )
+            image = cv2.resize(image, self.content[::-1], interpolation=method)
+        return self.pad(image)
+
+    def intrinsics(self, matrix):
+        rows, cols = self.region
+        h, w = self.content
+        affine = np.array(
+            [[w / self.source[1], 0, cols.start], [0, h / self.source[0], rows.start], [0, 0, 1]],
+            dtype=matrix.dtype,
+        )
+        return affine @ matrix
 
 
 def video_info(path: Path) -> tuple[int, float, tuple[int, int]]:
@@ -25,9 +75,15 @@ def video_info(path: Path) -> tuple[int, float, tuple[int, int]]:
 def read_frames(
     path: Path, indices: Sequence[int], image_size: tuple[int, int], *, depth: bool = False
 ) -> np.ndarray:
+    return read_frames_with_layout(path, indices, image_size, depth=depth)[0]
+
+
+def read_frames_with_layout(
+    path: Path, indices: Sequence[int], image_size: tuple[int, int] | None, *, depth: bool = False
+) -> tuple[np.ndarray, Letterbox]:
     capture = cv2.VideoCapture(str(path))
     frames = []
-    height, width = image_size
+    layout = None
     try:
         if not capture.isOpened():
             raise OSError(f"Could not open video: {path}")
@@ -57,11 +113,14 @@ def read_frames(
                     raise ValueError(f"Expected an integer depth image at frame {index} of {path}")
             else:
                 frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            if frame.shape[:2] != image_size:
-                interpolation = cv2.INTER_NEAREST if depth else cv2.INTER_AREA
-                frame = cv2.resize(frame, (width, height), interpolation=interpolation)
-            frames.append(frame)
+            if layout is None:
+                layout = Letterbox(frame.shape[:2], image_size or frame.shape[:2])
+            if frame.shape[:2] != layout.source:
+                raise ValueError(f"Video dimensions changed in {path}")
+            frames.append(layout.transform(frame, discrete=depth))
     finally:
         capture.release()
 
-    return np.stack(frames)
+    if layout is None:
+        raise ValueError("No frames decoded")
+    return np.stack(frames), layout

@@ -3,13 +3,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
 from ...config import DataConfig
-from ..video import read_frames, video_info
+from ..video import read_frames_with_layout, video_info
 from ..windows import sample_observation_windows
 
 
@@ -205,15 +204,22 @@ class EgoExoRelationsDataset(Dataset):
 
         views, indices = self.windows[index]
         size = views[0].size
-        rgb = np.stack([read_frames(view.path, indices, size) for view in views], axis=1)
+        clips, layouts = zip(
+            *(read_frames_with_layout(view.path, indices, size) for view in views), strict=True
+        )
+        rgb = np.stack(clips, axis=1)
         rgb = rgb.reshape(-1, *rgb.shape[2:])
         frames = [(view, frame) for frame in indices for view in views]
         instances = np.zeros((len(frames), *size), dtype=np.int32)
-        valid = np.ones_like(instances, dtype=bool)
-        for labels, usable, (view, frame) in zip(instances, valid, frames, strict=True):
+        valid = np.zeros_like(instances, dtype=bool)
+        for labels, usable, (view, frame), layout in zip(
+            instances, valid, frames, layouts * len(indices), strict=True
+        ):
+            usable[layout.region] = True
+            labels[~usable] = -1
             for track_id, annotation in view.masks.get(frame, []):
                 mask = np.asarray(decode_mask(annotation), dtype=np.uint8)
-                mask = cv2.resize(mask, size[::-1], interpolation=cv2.INTER_NEAREST) != 0
+                mask = layout.transform(mask, discrete=True) != 0
                 usable[mask & (labels != 0)] = False
                 labels[mask] = track_id
         frame_indices = torch.tensor([frame for _, frame in frames])
