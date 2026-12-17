@@ -1,0 +1,354 @@
+"""Single-device E3A model benchmark on an annotated EPIC/VISOR training window."""
+
+import argparse
+import gc
+import itertools
+import json
+import math
+import statistics
+import time
+from collections import defaultdict
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+import torch
+
+from e3a.config import load_config
+from e3a.data.collate import collate_windows
+from e3a.data.loader import build_dataset
+from e3a.experiments import anticipation_targets, data_sources, resolve_model_config
+from e3a.models import E3A
+from e3a.models.episode import forward_window
+from e3a.training.backbone import configure_backbone
+from e3a.training.loop import train_epoch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class Case:
+    frames: int = 8
+    height: int = 432
+    width: int = 768
+    objects: int = 64
+    detail: bool = True
+
+
+def cases(sweep):
+    base = Case()
+    if not sweep:
+        return [base]
+    return [
+        base,
+        replace(base, detail=False),
+        replace(base, objects=32),
+        replace(base, objects=32, detail=False),
+        replace(base, height=288, width=512),
+        replace(base, height=544, width=960),
+        replace(base, frames=16),
+    ]
+
+
+def parameters(model):
+    result = defaultdict(lambda: {"total": 0, "trainable": 0})
+    for name, p in model.named_parameters():
+        key = name.split(".")[0]
+        if name.startswith("entity_head.detail."):
+            key = "mask_detail"
+        if name.startswith("backbone.model."):
+            key = "backbone." + name.split(".")[2]
+        for group in (key, "all"):
+            result[group]["total"] += p.numel()
+            if p.requires_grad:
+                result[group]["trainable"] += p.numel()
+    return dict(result)
+
+
+def sync(cuda):
+    if cuda:
+        torch.cuda.synchronize()
+
+
+def measure(fn, cuda, warmup, repeats):
+    for _ in range(warmup):
+        fn()
+    sync(cuda)
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
+    samples = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        fn()
+        sync(cuda)
+        samples.append((time.perf_counter() - start) * 1000)
+    result = {
+        "median_ms": statistics.median(samples),
+        "p95_ms": sorted(samples)[math.ceil(0.95 * repeats) - 1],
+        "mean_ms": statistics.mean(samples),
+        "samples_ms": samples,
+    }
+    if cuda:
+        result.update(
+            peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
+            peak_reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
+        )
+    return result
+
+
+def stages(model, forward, cuda, repeats):
+    # Exclusive intervals: interactions and coarse geometry are nested inside VGGT.
+    modules = {
+        "backbone": model.backbone,
+        "dense_head": model.backbone.model.dense_head,
+        "coarse_geometry": model.coarse_geometry,
+        "mask_head": model.entity_head,
+        "mask_detail": model.entity_head.detail,
+        "relations": model.relation_head,
+        "anticipation": model.anticipation_head,
+        **{f"interaction_{k}": v for k, v in model.entity_interactions.items()},
+    }
+    marks = []
+    handles = []
+
+    def mark(key):
+        if cuda:
+            stamp = torch.cuda.Event(enable_timing=True)
+            stamp.record()
+        else:
+            stamp = time.perf_counter()
+        marks.append((key, stamp))
+
+    samples = defaultdict(list)
+    try:
+        for key, module in modules.items():
+            if module is None:
+                continue
+            module_key = key
+            handles.append(module.register_forward_pre_hook(lambda m, a, k=module_key: mark(k)))
+            handles.append(module.register_forward_hook(lambda m, a, out: mark(None)))
+        for _ in range(repeats):
+            marks.clear()
+            mark("other")
+            forward()
+            mark(None)
+            sync(cuda)
+            stack = []
+            totals = defaultdict(float)
+            for (key, start), (_, end) in itertools.pairwise(marks):
+                if key is None:
+                    stack.pop()
+                else:
+                    stack.append(key)
+                totals[stack[-1]] += start.elapsed_time(end) if cuda else (end - start) * 1000
+            for key, elapsed in totals.items():
+                samples[key].append(elapsed)
+    finally:
+        for handle in handles:
+            handle.remove()
+    return {key: statistics.mean(values) for key, values in samples.items()}
+
+
+def prepare(cfg, frames):
+    source = data_sources(cfg)["epic"]
+    source.data = replace(source.data, frames_per_window=frames, epic_sample_period_sec=4 / frames)
+    ds = build_dataset(source, "train")
+    # Resolve exactly the same label sets as the training entry point.
+    from types import SimpleNamespace
+
+    arch, _ = resolve_model_config(cfg, {"epic": source}, {"epic": SimpleNamespace(dataset=ds)})
+    indices = {
+        w.narration_id: i
+        for i, w in enumerate(ds.windows)
+        if any(f.visor_image and w.objects.get(f.visor_image.name) for f in w.frames)
+    }
+    if not indices:
+        raise ValueError("No labeled EPIC window. Check VISOR_ROOT and EPIC_RGB_ROOT.")
+    return source, ds, indices, arch
+
+
+def benchmark(case, cfg, prepared, uid, args, row):
+    source, ds, indices, arch = prepared
+    ds.image_size = (case.height, case.width)
+    sample = ds[indices[uid]]
+    batch = collate_windows([sample])
+    device = torch.device(args.device)
+    cuda = device.type == "cuda"
+    batch["rgb"] = batch["rgb"].to(device)
+    arch = replace(arch, num_entity_queries=case.objects + 2, refine_masks=case.detail)
+    torch.manual_seed(cfg.training.seed)
+    model = E3A(arch).to(device)
+    configure_backbone(model, cfg.training, epoch=1)
+    model.eval()
+    row.update(
+        parameters=parameters(model),
+        sample_id=uid,
+        annotated_frames=int(batch["annotations"]["mask_available"].sum()),
+        period_sec=source.data.epic_sample_period_sec,
+        backbone_width=arch.backbone_embed_dim,
+    )
+
+    def forward():
+        forward_window(model, batch, device)
+
+    def standalone():
+        model.backbone(batch["rgb"])
+
+    with torch.inference_mode():
+        row["standalone_vggt"] = measure(standalone, cuda, args.warmup, args.runs)
+        if cuda:
+            torch.cuda.empty_cache()
+        result = measure(forward, cuda, args.warmup, args.runs)
+        row["inference"] = result
+        row["overhead_percent"] = 100 * (result["mean_ms"] / row["standalone_vggt"]["mean_ms"] - 1)
+        result["windows_per_s"] = 1000 / result["mean_ms"]
+        result["frames_per_s"] = case.frames * result["windows_per_s"]
+        row["exclusive_stage_ms"] = stages(model, forward, cuda, min(5, args.runs))
+        if not args.no_flops:
+            try:
+                from torch.utils.flop_counter import FlopCounterMode
+
+                with FlopCounterMode(display=False) as counter:
+                    forward()
+                row["estimated_forward_gflops"] = counter.get_total_flops() / 1e9
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except (
+                ImportError,
+                NotImplementedError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                AssertionError,
+            ) as exc:
+                row["flop_error"] = str(exc)
+    if args.inference_only:
+        return
+    if cuda:
+        torch.cuda.empty_cache()
+    settings = replace(
+        cfg.training, loss=replace(cfg.training.loss, mask_boundary=float(case.detail))
+    )
+    targets = anticipation_targets(source, arch, None)
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=settings.learning_rate,
+        weight_decay=settings.weight_decay,
+    )
+
+    def step():
+        epoch = train_epoch(
+            model,
+            [batch],
+            optimizer,
+            settings,
+            device,
+            anticipation_targets=targets,
+            anticipation_config=cfg.anticipation,
+            use_memory=False,
+            registered_depth=False,
+        )
+        if not epoch.loss_counts.get("mask_dice") or not epoch.loss_counts.get("future_action"):
+            raise ValueError("Benchmark requires both mask and action supervision.")
+        row["training_counts"] = epoch.loss_counts
+
+    row["training"] = measure(step, cuda, args.warmup, args.train_runs)
+
+
+def summary(rows):
+    print("T  HxW      Obj Detail  VGGTms  E3Ams  P95ms  Win/s  InferMiB  StepMs  TrainMiB  GFLOPs")
+
+    def number(value):
+        return "-" if value is None else f"{value:.1f}"
+
+    for row in rows:
+        inf = row.get("inference", {})
+        train = row.get("training", {})
+        shape = f"{row['height']}x{row['width']}"
+        values = [
+            row.get("standalone_vggt", {}).get("median_ms"),
+            inf.get("median_ms"),
+            inf.get("p95_ms"),
+            inf.get("windows_per_s"),
+            inf.get("peak_allocated_mib"),
+            train.get("median_ms"),
+            train.get("peak_allocated_mib"),
+            row.get("estimated_forward_gflops"),
+        ]
+        print(
+            f"{row['frames']:2} {shape:9} {row['objects']:3} {row['detail']!s:6}",
+            " ".join(f"{number(value):7}" for value in values),
+            "OOM" if "oom" in row else "",
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    parser.add_argument("--sweep", action="store_true", help="Compare seven one-window settings")
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--runs", type=int, default=20)
+    parser.add_argument("--train-runs", type=int, default=3)
+    parser.add_argument("--no-flops", action="store_true")
+    parser.add_argument("--inference-only", action="store_true")
+    parser.add_argument(
+        "--random-init", action="store_true", help="Benchmark even without pretrained weights"
+    )
+    parser.add_argument("--output", type=Path, default=Path("outputs/benchmark_e3a.json"))
+    args = parser.parse_args()
+    if min(args.runs, args.warmup, args.train_runs) < 1:
+        parser.error("Warmup and repeat counts must be positive")
+    cuda = args.device == "cuda"
+    if cuda and not torch.cuda.is_available():
+        parser.error("CUDA unavailable. Run inside the e3a CUDA environment.")
+    cfg = load_config(ROOT / "configs", overrides=["experiment=epic_entityseg_detail"])
+    if args.random_init:
+        cfg.model.backbone_checkpoint = None
+    elif not cfg.model.backbone_checkpoint or not Path(cfg.model.backbone_checkpoint).is_file():
+        parser.error("Set VGGT_OMEGA_CHECKPOINT or explicitly choose --random-init.")
+    cfg.model.backbone_autocast = cuda
+    cfg.loader.num_workers = 0
+    plan = cases(args.sweep)
+    print("Selecting one shared EPIC training sample with VISOR masks...", flush=True)
+    prepared = {n: prepare(cfg, n) for n in sorted({case.frames for case in plan})}
+    shared = set.intersection(*(set(item[2]) for item in prepared.values()))
+    if not shared:
+        parser.error("No common annotated sample across frame rates")
+    uid = min(shared)
+    report = {
+        "device": torch.cuda.get_device_name() if cuda else "cpu",
+        "torch": str(torch.__version__),
+        "cuda": torch.version.cuda,
+        "pretrained_backbone": not args.random_init,
+        "batch_size": 1,
+        "warmup": args.warmup,
+        "results": [],
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    print(report["device"], uid, flush=True)
+    for case in plan:
+        print(case, flush=True)
+        gc.collect()
+        if cuda:
+            torch.cuda.empty_cache()
+        row = asdict(case)
+        try:
+            benchmark(case, cfg, prepared[case.frames], uid, args, row)
+        except torch.cuda.OutOfMemoryError as exc:
+            row["oom"] = str(exc)
+            print("CUDA OOM, continuing with next case.", flush=True)
+        report["results"].append(row)
+        tmp = args.output.with_suffix(args.output.suffix + ".tmp")
+        tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(args.output)
+        if "exclusive_stage_ms" in row:
+            print("Stage ms", {k: round(v, 2) for k, v in row["exclusive_stage_ms"].items()})
+        if "flop_error" in row:
+            print("FLOP estimation unavailable:", row["flop_error"])
+        if "parameters" in row:
+            print("Parameters:", row["parameters"]["all"], flush=True)
+        print("Saved", args.output, flush=True)
+    summary(report["results"])
+
+
+if __name__ == "__main__":
+    main()

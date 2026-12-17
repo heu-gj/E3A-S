@@ -539,3 +539,49 @@ def test_small_and_edge_scores_include_misses():
         == scores["inner_edge_iou_2px"]
         == 0.5
     )
+
+
+def test_benchmark_cli(unified_clip, monkeypatch, tmp_path):
+    import runpy
+    from dataclasses import replace
+
+    monkeypatch.syspath_prepend(str(ROOT / "third_party/vggt-omega"))
+    module = runpy.run_path(str(ROOT / "tools/benchmark_e3a.py"))
+    assert len(set(module["cases"](True))) == 7
+    cfg = load_config(
+        ROOT / "configs",
+        overrides=["experiment=epic_entityseg_detail", "model.backbone_embed_dim=64"],
+    )
+    main = module["main"]
+    case = module["Case"](8, 64, 64, 8)
+    monkeypatch.setitem(main.__globals__, "load_config", lambda *a, **kw: cfg)
+    monkeypatch.setitem(
+        main.__globals__, "cases", lambda sweep: [case, replace(case, detail=False)]
+    )
+    path = tmp_path / "test.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "benchmark_e3a.py",
+            "--random-init",
+            "--device",
+            "cpu",
+            "--runs",
+            "1",
+            "--warmup",
+            "1",
+            "--train-runs",
+            "1",
+            "--output",
+            str(path),
+        ],
+    )
+    main()
+    result, baseline = json.loads(path.read_text())["results"]
+    assert result["estimated_forward_gflops"] > 0
+    assert result["parameters"]["all"]["total"] > baseline["parameters"]["all"]["total"]
+    assert result["training_counts"]["mask_dice"] > 0
+    assert result["inference"]["median_ms"] > 0
+    assert result["training"]["median_ms"] > 0
+    assert result["exclusive_stage_ms"]["mask_detail"] > 0
+    assert "mask_detail" not in baseline["exclusive_stage_ms"]
