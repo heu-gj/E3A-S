@@ -129,6 +129,7 @@ def _comparable_contract(contract):
         if "loss" in contract["optimization_protocol"]:
             comparable["optimization_protocol"]["loss"] = {
                 "duplicate": 0.0,
+                "mask_boundary": 0.0,
                 "entity_category": 1.0,
                 **contract["optimization_protocol"]["loss"],
             }

@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - epic_entityseg_buckets
+  - _self_
+
+model:
+  refine_masks: true
+  num_entity_queries: 66  # two hands and 64 objects
+training:
+  loss:
+    mask_boundary: 1.0
+output_dir: outputs/epic_entityseg_detail

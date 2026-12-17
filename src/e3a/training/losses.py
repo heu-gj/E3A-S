@@ -64,6 +64,20 @@ def _forecast_losses(
     return losses
 
 
+def boundary_loss(bce: Tensor, masks: Tensor, valid: Tensor) -> Tensor:
+    """Per-instance BCE on a two-pixel band, excluding void and padding transitions."""
+    positive = (masks > 0) & valid
+    negative = ~positive & valid
+    near_fg = F.max_pool2d(positive.float(), 5, 1, 2) > 0
+    near_bg = F.max_pool2d(negative.float(), 5, 1, 2) > 0
+
+    # Balance the two sides even when the foreground is a very thin structure.
+    def mean_on(region):
+        return bce.masked_fill(~region, 0).sum((-2, -1)) / region.sum((-2, -1)).clamp_min(1)
+
+    return 0.5 * (mean_on(positive & near_bg) + mean_on(negative & near_fg))
+
+
 def compute_entity_loss(
     predictions: dict[str, Tensor],
     annotations: dict,
@@ -319,6 +333,8 @@ def compute_entity_loss(
                 future_sums[key] = future_sums.get(key, zero) + loss
                 future_counts[key] = future_counts.get(key, 0) + int(labeled.sum())
         bce = F.binary_cross_entropy_with_logits(mask_logits, masks, reduction="none")
+        if weights.mask_boundary:
+            sums["mask_boundary"] = sums["mask_boundary"] + boundary_loss(bce, masks, valid).sum()
         sums["mask_bce"] = (
             sums["mask_bce"]
             + (bce.masked_fill(~valid, 0).sum(dim=(-2, -1)) / valid.sum(dim=(-2, -1))).sum()

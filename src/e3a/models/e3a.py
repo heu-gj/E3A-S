@@ -93,7 +93,9 @@ class E3A(nn.Module):
                 for layer in (14, 20)
             }
         )
-        self.entity_head = EntityHead(config.entity_dim, self.backbone.pixel_dim)
+        self.entity_head = EntityHead(
+            config.entity_dim, self.backbone.pixel_dim, refine=config.refine_masks
+        )
         self.entity_classifier = (
             nn.Linear(config.entity_dim, config.entity_num_classes)
             if config.entity_num_classes
@@ -304,7 +306,7 @@ class E3A(nn.Module):
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
         predictions["entity_tokens"] = entities
-        predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:]))
+        predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:], rgb=rgb))
         if hands := self.config.num_hand_queries:
             predictions["hand_visible"] = (
                 predictions["visibility_logits"][:, :, :hands].sigmoid()

@@ -111,6 +111,7 @@ class ModelConfig:
     forecast_align_slots: bool = False
     forecast_pair_motion: bool = False
     backbone_embed_dim: int = 1024
+    refine_masks: bool = False
 
 
 @dataclass
@@ -137,6 +138,7 @@ class ActionSegmentationConfig:
 class EntityLossConfig:
     mask_bce: float = 1.0
     mask_dice: float = 1.0
+    mask_boundary: float = 0.0
     box_l1: float = 5.0
     box_giou: float = 2.0
     visibility: float = 1.0

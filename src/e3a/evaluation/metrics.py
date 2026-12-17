@@ -48,11 +48,22 @@ def _count_matches(iou: Tensor, threshold: float) -> int:
     return int(eligible[rows, cols].sum())
 
 
+def _inner_edge(masks: Tensor, valid: Tensor) -> Tensor:
+    """Two-pixel inner contour. Unknown pixels cannot create an edge."""
+    near_background = torch.nn.functional.max_pool2d((valid & ~masks).float(), 5, 1, 2)
+    return masks & valid & (near_background > 0)
+
+
 @dataclass
 class EntityMetrics:
     visible_targets: int = 0
     mask_matches: int = 0
     box_matches: int = 0
+    mask_hits75: int = 0
+    small_targets: int = 0
+    small_hits75: int = 0
+    edge_sum: float = 0.0
+    edge_targets: int = 0
 
     def update(
         self,
@@ -63,15 +74,30 @@ class EntityMetrics:
         threshold: float,
     ) -> None:
         self.visible_targets += int(targets.visible.sum())
-        scored = targets.visible.any(dim=1) & detected.any(dim=1)
-        for frame in scored.nonzero(as_tuple=True)[0].tolist():
+        for frame in targets.visible.any(dim=1).nonzero(as_tuple=True)[0].tolist():
             visible = targets.visible[frame]
-            overlap = mask_iou(
-                masks[frame, detected[frame]],
-                targets.masks[frame, visible],
-                targets.pixel_valid[frame],
-            )
+            valid = targets.pixel_valid[frame]
+            truth = targets.masks[frame, visible]
+            small = truth.sum((-2, -1)) * 100 <= valid.sum()
+            self.small_targets += int(small.sum())
+            edges = _inner_edge(truth, valid)
+            self.edge_targets += int(edges.flatten(1).any(1).sum())
+            predicted = masks[frame, detected[frame]]
+            if not len(predicted):
+                continue
+            overlap = mask_iou(predicted, truth, valid)
             self.mask_matches += _count_matches(overlap, threshold)
+            # One assignment for both size strata. Missed instances contribute zero.
+            priority = (overlap >= 0.75).float() * (1 + min(overlap.shape)) + overlap
+            rows, cols = linear_sum_assignment(-priority.cpu().numpy())
+            hits = overlap[rows, cols] >= 0.75
+            self.mask_hits75 += int(hits.sum())
+            self.small_hits75 += int((hits & small[cols]).sum())
+            pred_edges = _inner_edge(predicted[rows], valid)
+            gt_edges = edges[cols]
+            intersection = (pred_edges & gt_edges).sum((-2, -1))
+            union = (pred_edges | gt_edges).sum((-2, -1))
+            self.edge_sum += float((intersection / union.clamp_min(1)).sum())
 
             pred_boxes = box_convert(boxes[frame, detected[frame]], "cxcywh", "xyxy").clamp(0, 1)
             gt_boxes = box_convert(targets.boxes_cxcywh[frame, visible], "cxcywh", "xyxy")
@@ -82,6 +108,12 @@ class EntityMetrics:
         return {
             "visible_targets": count,
             "mask_matches": self.mask_matches,
+            "mask_recall75": self.mask_hits75 / count if count else None,
+            "small_mask_targets": self.small_targets,
+            "small_mask_recall75": self.small_hits75 / self.small_targets
+            if self.small_targets
+            else None,
+            "inner_edge_iou_2px": self.edge_sum / self.edge_targets if self.edge_targets else None,
             "box_matches": self.box_matches,
             "mask_recall": self.mask_matches / count if count else None,
             "box_recall": self.box_matches / count if count else None,

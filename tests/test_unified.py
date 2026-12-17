@@ -191,6 +191,8 @@ def test_end_to_end_unified_training_with_narrow_omega(
     unified_clip.model.backbone_embed_dim = 64
     torch.manual_seed(3)
     cfg = unified_clip
+    cfg.model.refine_masks = grounded
+    cfg.training.loss.mask_boundary = float(grounded)
     if grounded:
         cfg.data.target_annotations = tmp_path / "links.jsonl"
         cfg.data.target_annotations.write_text(
@@ -232,6 +234,8 @@ def test_end_to_end_unified_training_with_narrow_omega(
     )
     if grounded:
         assert result.loss_counts["future_target"] == 1
+        assert result.losses["mask_boundary"] > 0
+        assert model.entity_head.detail.rgb[1].weight.grad.abs().sum() > 0
     for key in ("future_action", "entity_category", "visibility", "contact"):
         assert np.isfinite(result.losses[key])
     for block in model.entity_interactions.values():
@@ -486,3 +490,52 @@ def test_letterbox_mp4_visor_alignment(unified_clip):
     for key, value in (("instance_map", -1), ("semantic_map", -1), ("pixel_valid", False)):
         expected = torch.nn.functional.pad(reference["annotations"][key], (16, 16), value=value)
         torch.testing.assert_close(fitted["annotations"][key], expected)
+
+
+def test_detail_config_and_boundary_ignore():
+    from e3a.training.losses import boundary_loss
+
+    cfg = load_config(ROOT / "configs", overrides=["experiment=epic_entityseg_detail"])
+    assert cfg.model.refine_masks and cfg.model.num_entity_queries == 66
+    assert (
+        cfg.training.loss.mask_boundary == 1 and len(cfg.sources["entity"].entityseg_buckets) == 7
+    )
+    valid = torch.ones(1, 9, 16, dtype=torch.bool)
+    valid[:, :, :3] = False
+    positive = valid.clone()
+    bce = torch.ones_like(valid, dtype=torch.float, requires_grad=True)
+    assert boundary_loss(bce, positive, valid).item() == 0
+    positive[:, :, 9:] = False
+    loss = boundary_loss(bce, positive, valid)
+    assert loss.item() == 1
+    loss.sum().backward()
+    assert bce.grad[0, :, 7:11].min() > 0
+    assert bce.grad[0, :, :7].count_nonzero() == 0 and bce.grad[0, :, 11:].count_nonzero() == 0
+
+
+def test_small_and_edge_scores_include_misses():
+    from e3a.evaluation.metrics import EntityMetrics
+
+    ids = torch.zeros(1, 1, 32, 32, dtype=torch.long)
+    ids[0, 0, 2:4, 2:4] = 1
+    ids[0, 0, 10:26, 10:26] = 2
+    target = build_entity_targets(
+        {
+            "instance_map": ids,
+            "pixel_valid": ids >= 0,
+            "mask_available": torch.ones(1, 1, dtype=torch.bool),
+        },
+        0,
+        "cpu",
+    )
+    stats = EntityMetrics()
+    for detected in (True, False):
+        stats.update(target.masks, target.boxes_cxcywh, torch.full((1, 2), detected), target, 0.5)
+    scores = stats.compute()
+    assert scores["small_mask_targets"] == 2
+    assert (
+        scores["mask_recall75"]
+        == scores["small_mask_recall75"]
+        == scores["inner_edge_iou_2px"]
+        == 0.5
+    )
