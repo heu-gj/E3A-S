@@ -1,5 +1,6 @@
 """Original-resolution Adobe EntitySeg. Stream the shards once, read one image per sample."""
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -13,6 +14,7 @@ from torch.utils.data import Dataset
 
 GROUPS = ("entity_01_11580", "entity_02_11598", "entity_03_10049")
 INDEX = "entityseg-v1.sqlite"
+REPORT = "entityseg-size-report.jsonl"
 
 
 def sources(root):
@@ -26,12 +28,40 @@ def signature(root):
     return str([(p.stat().st_size, p.stat().st_mtime_ns) for _, _, p in sources(root)])
 
 
-def build_index(root):
+def _layout(size, expected, orientation):
+    # Preserve the original raw-pixel convention when the annotation already fits.
+    if size == expected:
+        return "raw"
+    if orientation in (5, 6, 7, 8) and size[::-1] == expected:
+        return "exif"
+    return "skip"
+
+
+def _read_rgb(path, expected):
+    from PIL import Image, ImageOps
+
+    rgb = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+    if rgb is None:
+        raise OSError(f"Missing or invalid RGB: {path}")
+    if rgb.shape[:2] == expected[::-1]:
+        return cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+    with Image.open(path) as image:
+        if _layout(image.size, expected, image.getexif().get(274, 1)) == "exif":
+            corrected = ImageOps.exif_transpose(image)
+            if corrected.size == expected:
+                return np.asarray(corrected.convert("RGB"))
+        raise ValueError(
+            f"Image changed after indexing: {path}, RGB={image.size}, expected={expected}"
+        )
+
+
+def build_index(root, *, strict=False):
     import ijson
     from PIL import Image
 
     root = Path(root).expanduser().resolve()
     stamp = signature(root)
+    issues = []
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         path = Path(tmp) / INDEX
         with closing(sqlite3.connect(path)) as db:
@@ -45,6 +75,7 @@ def build_index(root):
             for split, group, file in sources(root):
                 print("Indexing", file.name, flush=True)
                 lookup = {}
+                skipped = corrected = 0
                 with file.open("rb") as f:
                     for img in ijson.items(f, "images.item"):
                         name = Path(img["file_name"])
@@ -61,7 +92,32 @@ def build_index(root):
                         h, w = img["height"], img["width"]
                         with Image.open(root / "images" / name) as image:
                             if image.size != (w, h):
-                                raise ValueError(f"RGB size mismatch: {name}")
+                                orientation = image.getexif().get(274, 1)
+                                action = _layout(image.size, (w, h), orientation)
+                                reason = "unconfirmed"
+                                if abs(image.width * h - image.height * w) <= max(w, h):
+                                    reason = "similar_aspect"
+                                elif image.size == (h, w):
+                                    reason = "swapped_axes"
+                                record = {
+                                    "split": split,
+                                    "file": str(name),
+                                    "rgb_wh": image.size,
+                                    "annotation_wh": (w, h),
+                                    "exif": orientation,
+                                    "action": action,
+                                    "reason": reason,
+                                }
+                                issues.append(record)
+                                if len(issues) <= 5:
+                                    print(record, flush=True)
+                                if action == "skip":
+                                    if strict:
+                                        raise ValueError(f"Unresolved RGB size mismatch: {record}")
+                                    skipped += 1
+                                    lookup[img["id"]] = None
+                                    continue
+                                corrected += 1
                         key = db.execute(
                             "INSERT INTO images(split,name,h,w) VALUES(?,?,?,?)",
                             (split, str(name), h, w),
@@ -70,7 +126,10 @@ def build_index(root):
                 count = ignored = 0
                 with file.open("rb") as f:
                     for ann in ijson.items(f, "annotations.item"):
-                        key, h, w = lookup[ann["image_id"]]
+                        entry = lookup[ann["image_id"]]
+                        if entry is None:
+                            continue
+                        key, h, w = entry
                         rle = ann["segmentation"]
                         if (
                             rle["size"] != [h, w]
@@ -87,13 +146,21 @@ def build_index(root):
                         )
                         count += 1
                         ignored += skip
+                print(
+                    f"{len(lookup) - skipped}/{len(lookup)} images, EXIF corrected={corrected}, skipped={skipped}, {count} retained masks, {ignored} ignored",
+                    flush=True,
+                )
                 if not lookup or count == ignored:
                     raise ValueError(f"No usable samples: {file}")
                 db.commit()
-                print(f"{len(lookup)} images, {count} masks, {ignored} ignored", flush=True)
+
             if signature(root) != stamp:
                 raise ValueError("Annotations changed during indexing")
+        report = Path(tmp) / REPORT
+        report.write_text("".join(json.dumps(row) + "\n" for row in issues), encoding="utf-8")
+        report.replace(root / REPORT)
         path.replace(root / INDEX)
+        print(f"Size report: {root / REPORT} ({len(issues)} records)", flush=True)
 
 
 class EntitySegDataset(Dataset):
@@ -129,12 +196,10 @@ class EntitySegDataset(Dataset):
             self.pid = os.getpid()
         key, name, h, w = self.rows[index]
         path = self.root / "images" / name
-        rgb = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
-        if rgb is None or rgb.shape[:2] != (h, w):
-            raise OSError(f"Missing or invalid RGB: {path}")
+        rgb = _read_rgb(path, (w, h))
         height, width = self.size or (h, w)
         rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
-        rgb = torch.from_numpy(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)
+        rgb = torch.from_numpy(rgb).permute(2, 0, 1)
         ids = np.zeros((height, width), dtype=np.int32)
         rows = self.db.execute(
             "SELECT counts,ignored FROM masks WHERE img=? ORDER BY rowid", (key,)

@@ -1,6 +1,7 @@
 """Build the shared EntitySeg index and preview RGB/mask alignment."""
 
 import argparse
+import json
 import os
 import sqlite3
 from contextlib import closing
@@ -9,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from e3a.data.datasets.entityseg import INDEX, EntitySegDataset, build_index
+from e3a.data.datasets.entityseg import INDEX, REPORT, EntitySegDataset, build_index
 
 
 def main():
@@ -20,10 +21,19 @@ def main():
         default=Path(os.getenv("ENTITYSEG_ROOT", "/data2/gaojia/datasets/EntitySeg")),
     )
     p.add_argument("--rebuild", action="store_true")
+    p.add_argument(
+        "--strict", action="store_true", help="Rebuild and fail on unresolved RGB size mismatches."
+    )
     args = p.parse_args()
     root = args.root.expanduser()
-    if args.rebuild or not (root / INDEX).exists():
-        build_index(root)
+    if args.strict or args.rebuild or not (root / INDEX).exists():
+        build_index(root, strict=args.strict)
+    corrected = set()
+    if (root / REPORT).exists():
+        for line in (root / REPORT).read_text().splitlines():
+            record = json.loads(line)
+            if record["action"] == "exif":
+                corrected.add(record["file"])
     rng = np.random.default_rng(42)
     for split in ("train", "val"):
         ds = EntitySegDataset(root, split, (288, 512))
@@ -52,7 +62,10 @@ def main():
             int((counts == 0).sum()),
         )
         previews = []
-        for idx in np.linspace(0, len(ds) - 1, 6, dtype=int):
+        examples = [i for i, row in enumerate(ds.rows) if row[1] in corrected][:3]
+        if examples:
+            print("First preview rows (EXIF corrected):", [ds.rows[i][1] for i in examples])
+        for idx in examples + np.linspace(0, len(ds) - 1, 6 - len(examples), dtype=int).tolist():
             sample = ds[int(idx)]
             rgb = sample["rgb"][0].permute(1, 2, 0).numpy() * 255
             ids = sample["annotations"]["instance_map"][0].numpy()
