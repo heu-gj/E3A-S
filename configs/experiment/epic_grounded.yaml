@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - epic_unified_visor
+  - _self_
+
+data:
+  target_annotations: ${oc.env:EPIC_TARGETS,null}
+  epic_weak_grounding: true
+  visor_auto_categories: true
+anticipation:
+  target_weight: 1.0
+  weak_target_weight: 0.2
+training:
+  loss:
+    duplicate: 0.1
+output_dir: outputs/epic_grounded

@@ -80,7 +80,7 @@ def compute_entity_loss(
     sums = {
         field.name: zero
         for field in fields(weights)
-        if field.name not in {"contact", "entity_category"}
+        if field.name not in {"contact", "entity_category", "duplicate"}
     }
     matched_count = visibility_count = 0
     future_sums: dict[str, Tensor] = {}
@@ -186,7 +186,8 @@ def compute_entity_loss(
         event = future_events[index] if future_events is not None else None
         if event is not None:
             forecast_ids, forecast_slots = known_ids, known_slots
-            if event.target_instance_id is not None:
+            local = frame_local is not None and bool(frame_local[index])
+            if event.target_instance_id is not None and not local:
                 # Only overlapping windows need an unfiltered copy for forecasting.
                 forecast_targets = (
                     build_entity_targets(annotations, index, visibility.device)
@@ -217,6 +218,13 @@ def compute_entity_loss(
                 forecast_ids,
                 forecast_slots,
             )
+            if local and event.target_instance_id is not None:
+                if "future_target" not in future and not event.weak_target:
+                    raise ValueError(
+                        "Verified target unmatched. Check object query capacity and target mask."
+                    )
+                if event.weak_target and "future_target" in future:
+                    future["future_weak_target"] = future.pop("future_target")
             if event.noun_index is not None:
                 noun_log_probs = (
                     predictions["future_noun_logits"][index]
@@ -256,6 +264,30 @@ def compute_entity_loss(
                 )
                 future_counts["contact"] = future_counts.get("contact", 0) + len(contacts)
         known = positive | targets.exhaustive[:, None]
+        if "exhaustive_objects" in annotations:
+            complete = annotations["exhaustive_objects"][index].to(visibility.device)
+            known[:, num_hands:] |= (targets.available & complete)[:, None]
+        if weights.duplicate and frame_local is not None and bool(frame_local[index]):
+            for t in targets.available.nonzero(as_tuple=True)[0].tolist():
+                # Only penalize unmatched queries explaining an already matched object.
+                unmatched = (~known[t, num_hands:]).nonzero(as_tuple=True)[0] + num_hands
+                matched = matches[frames == t]
+                matched = matched[slots[matched] >= num_hands]
+                if not unmatched.numel() or not matched.numel():
+                    continue
+                with torch.no_grad():
+                    pred = (clip["mask_logits"][t, unmatched] > 0) & targets.pixel_valid[t]
+                    pred = pred.flatten(1).float()
+                    gt = targets.masks[t, tracks[matched]].flatten(1).float()
+                    intersection = pred @ gt.T
+                    union = pred.sum(1, keepdim=True) + gt.sum(1) - intersection
+                    duplicate = (intersection / union.clamp_min(1)).amax(1) >= 0.8
+                if duplicate.any():
+                    penalty = F.softplus(visibility[t, unmatched[duplicate]].float()).sum()
+                    future_sums["duplicate"] = future_sums.get("duplicate", zero) + penalty
+                    future_counts["duplicate"] = future_counts.get("duplicate", 0) + int(
+                        duplicate.sum()
+                    )
         if hand_ids is not None:
             # Unknown sides and missing annotations are never negative supervision.
             known[:, :num_hands] |= targets.available[:, None] & (hand_ids == 0)
@@ -316,7 +348,7 @@ def compute_entity_loss(
             total = total + components[name] * getattr(
                 future_config, name.removeprefix("future_") + "_weight"
             )
-        elif name in {"contact", "entity_category"}:
+        elif name in {"contact", "entity_category", "duplicate"}:
             total = total + getattr(weights, name) * components[name]
     return EntityLoss(
         total,

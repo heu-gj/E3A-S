@@ -103,6 +103,8 @@ def _comparable_contract(contract):
     sources = {}
     for name, source in contract.get("source_data", {}).items():
         source = {
+            "epic_weak_grounding": False,
+            "visor_auto_categories": False,
             "visor_exhaustive_hands": False,
             "epic_rgb_root": None,
             "epic_sample_period_sec": 0.5,
@@ -125,6 +127,7 @@ def _comparable_contract(contract):
         }
         if "loss" in contract["optimization_protocol"]:
             comparable["optimization_protocol"]["loss"] = {
+                "duplicate": 0.0,
                 "entity_category": 1.0,
                 **contract["optimization_protocol"]["loss"],
             }
@@ -134,6 +137,7 @@ def _comparable_contract(contract):
                 0.0 if anticipation.get("predict_nouns") else AnticipationConfig().action_weight
             )
             comparable["optimization_protocol"]["anticipation"] = {
+                "weak_target_weight": 0.0,
                 "action_weight": legacy_weight,
                 **anticipation,
             }
@@ -143,7 +147,7 @@ def _comparable_contract(contract):
 def _primary_score(result, source, targets):
     metrics = result.metrics
     if targets is not None:
-        if metrics["verified_multi_candidate_count"]:
+        if not targets.sparse_epic and metrics["verified_multi_candidate_count"]:
             return metrics["verified_multi_candidate_joint_accuracy"]
         if targets.sparse_epic:
             if targets.nouns:
@@ -356,6 +360,15 @@ def train(
             raise ValueError(
                 "No supervised mask matches in this epoch. Check VISOR alignment or increase "
                 "training.max_batches_per_epoch."
+            )
+        if (
+            rank() == 0
+            and any(source.data.epic_weak_grounding for source in configs.values())
+            and not any(result.loss_counts.get(k) for k in ("future_target", "future_weak_target"))
+        ):
+            warnings.warn(
+                "No EPIC target supervision in this epoch. Check noun names, aligned VISOR frames and EPIC_TARGETS.",
+                stacklevel=2,
             )
         history.append(result)
         optimizer_steps += result.optimizer_steps

@@ -22,6 +22,7 @@ class Forecast:
     top_verbs: tuple[str, ...] = ()
     top_nouns: tuple[str, ...] = ()
     top_actions: tuple[tuple[str, str], ...] = ()
+    ranked_targets: tuple[int | None, ...] = ()
 
 
 def decode_forecasts(
@@ -31,6 +32,11 @@ def decode_forecasts(
     noun_labels: tuple[str, ...] = (),
 ) -> list[Forecast]:
     joint = future_log_joint(outputs, verb_indices).exp()
+    # Marginal target ranking is distinct from the joint (target, verb) argmax.
+    # The scene option occupies a rank; masked hand slots cannot be recalled.
+    target_scores = outputs["future_target_logits"].float()
+    values, indices = target_scores.topk(min(5, target_scores.shape[-1]), dim=-1)
+    ranked = indices.masked_fill(~values.isfinite() | (indices == joint.shape[1] - 1), -1)
     verb_probabilities = joint.sum(dim=1)
     verb_index = verb_probabilities.argmax(dim=1)
     joint_score, joint_index = joint.flatten(1).max(dim=1)
@@ -67,6 +73,7 @@ def decode_forecasts(
                 (labels[index // len(noun_labels)], noun_labels[index % len(noun_labels)])
                 for index in actions
             ),
+            tuple(i if i >= 0 else None for i in ranking),
         )
         for (
             event_probability,
@@ -79,6 +86,7 @@ def decode_forecasts(
             top,
             nouns,
             actions,
+            ranking,
         ) in zip(
             outputs["future_event_logits"].float().sigmoid().tolist(),
             verb_index.tolist(),
@@ -90,6 +98,7 @@ def decode_forecasts(
             top_verbs,
             top_nouns,
             top_actions,
+            ranked.tolist(),
             strict=True,
         )
     ]
@@ -107,6 +116,8 @@ class AnticipationMetrics:
     grounded_hits: int = 0
     targets: int = 0
     target_hits: int = 0
+    target_top1_hits: int = 0
+    target_top5_hits: int = 0
     verb_examples: Counter = field(default_factory=Counter)
     verb_top5_hits: Counter = field(default_factory=Counter)
     unseen_verbs: int = 0
@@ -132,7 +143,7 @@ class AnticipationMetrics:
         track_slots: dict[int, int] | None = None,
         known_tracks: set[int] | None = None,
     ) -> None:
-        predicts_event = forecast.event_probability >= 0.5
+        predicts_event = not event.event_valid or forecast.event_probability >= 0.5
         if event.event_valid:
             self.events += 1
             self.event_hits += predicts_event == event.occurs
@@ -160,7 +171,7 @@ class AnticipationMetrics:
         if label is not None:
             self.verbs += 1
             self.verb_hits += forecast.verb == label
-        if event.target_instance_id is None:
+        if event.target_instance_id is None or event.weak_target:
             return
         tracks = torch.where(targets.instance_ids == event.target_instance_id)[0]
         observed_ids = (
@@ -178,6 +189,9 @@ class AnticipationMetrics:
             expected_slot = track_slots.get(event.target_instance_id)
             target_hit = expected_slot is not None and forecast.target_slot == expected_slot
             self.target_hits += target_hit
+            ranking = forecast.ranked_targets or (forecast.target_slot,)
+            self.target_top1_hits += expected_slot is not None and expected_slot in ranking[:1]
+            self.target_top5_hits += expected_slot is not None and expected_slot in ranking[:5]
             if verified:
                 joint_hit = (
                     predicts_event
@@ -227,6 +241,12 @@ class AnticipationMetrics:
             "future_onset_count": self.onsets,
             "future_onset_mae_sec": self.onset_error / self.onsets if self.onsets else None,
             "future_target_count": self.targets,
+            "future_target_recall_at_1": self.target_top1_hits / self.targets
+            if self.targets
+            else None,
+            "future_target_recall_at_5": self.target_top5_hits / self.targets
+            if self.targets
+            else None,
             "future_target_accuracy": self.target_hits / self.targets if self.targets else None,
             "future_joint_count": self.grounded,
             "future_joint_accuracy": self.grounded_hits / self.grounded if self.grounded else None,

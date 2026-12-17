@@ -30,7 +30,7 @@ def report(sample):
 def check_epic(split):
     config = load_config(
         Path(__file__).resolve().parents[1] / "configs",
-        overrides=["experiment=epic_unified_visor", "device=cpu"],
+        overrides=["experiment=epic_grounded", "device=cpu"],
     )
     print(
         split, config.data.epic_rgb_root, config.data.epic_annotations, config.data.root, flush=True
@@ -42,7 +42,25 @@ def check_epic(split):
         if any(f.visor_image and f.visor_image.name in window.objects for f in window.frames)
     ]
     print(split, dataset.coverage, "VISOR windows", len(hits), "/", len(dataset))
-    report(dataset[hits[0] if hits else 0])
+    linked = [i for i in hits if dataset.windows[i].grounding.target > 0]
+    if split == "train":
+        print("VISOR category head width", dataset.category_count)
+        if not linked:
+            print("WARNING: no training targets matched. Check VISOR names and EPIC_TARGETS.")
+    report(dataset[(linked or hits or [0])[0]])
+    for i in (linked or hits)[:2]:
+        window = dataset.windows[i]
+        for f in reversed(window.frames):
+            if f.visor_image and f.visor_image.name in window.objects:
+                print(
+                    "sample_id",
+                    window.narration_id,
+                    "image",
+                    f.visor_image.name,
+                    "VISOR id/name",
+                    [(o.get("id"), o.get("name")) for o in window.objects[f.visor_image.name]],
+                )
+                break
     if split == "train" and not hits:
         raise ValueError(
             "No exact VISOR training matches. Check frame_mapping.json, JPGs and JSON."

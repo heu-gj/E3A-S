@@ -3,7 +3,7 @@ import csv
 import json
 import math
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -13,6 +13,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from ...config import DataConfig
+from ..grounding import Grounding, read_links, resolve_grounding
 from ..video import read_frames, video_info
 from .hoi4d_annotations import ActionSegment
 
@@ -223,6 +224,7 @@ class _Observation:
     event: ActionSegment | None
     narration_id: str
     protocol_cutoff: float | None
+    grounding: Grounding = field(default_factory=Grounding)
 
 
 class VISORDataset(Dataset):
@@ -331,6 +333,14 @@ class VISORDataset(Dataset):
                     raise ValueError(f"Requested VISOR IDs held out for EPIC: {sorted(overlap)}")
                 selected = [video for video in selected if video not in held_out]
 
+        links = read_links(config.target_annotations) if epic_protocol else {}
+        if links:
+            split_ids = {row["narration_id"] for rows in actions.values() for row in rows}
+        weak = epic_protocol and split == "train" and config.epic_weak_grounding
+        self.category_count = 0
+        self.grounded = epic_protocol and (
+            config.epic_weak_grounding or config.target_annotations is not None
+        )
         for video in selected:
             if video not in video_files and not self.dense_rgb:
                 raise ValueError(f"Extracted VISOR RGB missing for {split} video {video!r}.")
@@ -387,14 +397,33 @@ class VISORDataset(Dataset):
                 if path is not None and path.exists()
                 else {}
             )
+            if config.visor_auto_categories and split == "train":
+                for items in objects.values():
+                    for obj in items:
+                        self.category_count = max(self.category_count, int(obj["class_id"]) + 1)
+            names = (
+                {
+                    row["narration_id"]: (row.get("noun") or "").strip().casefold()
+                    for row in actions[video]
+                }
+                if weak
+                else {}
+            )
             for frames, event, uid, protocol_cutoff in windows:
-                self.windows.append(
-                    _Observation(video, objects, frames, event, uid, protocol_cutoff)
-                )
+                window = _Observation(video, objects, frames, event, uid, protocol_cutoff)
+                if uid in links or names.get(uid):
+                    grounding = resolve_grounding(window, links.get(uid), names.get(uid))
+                    window = _Observation(
+                        video, objects, frames, event, uid, protocol_cutoff, grounding
+                    )
+                self.windows.append(window)
                 if event is not None:
                     self.action_labels.add(event.label.casefold())
                     if event.noun:
                         self.noun_labels.add(event.noun)
+        if links:
+            skipped = (links.keys() & split_ids) - {w.narration_id for w in self.windows}
+            self.coverage["links_outside_windows"] = len(skipped)
         if not self.windows:
             raise ValueError(
                 f"No usable {config.source} {split} windows. Check RGB and annotation coverage."
@@ -404,6 +433,17 @@ class VISORDataset(Dataset):
         )
         if epic_protocol:
             self.coverage.update(_epic_coverage(self.windows))
+            if self.grounded:
+                self.coverage.update(
+                    verified_targets=sum(
+                        w.grounding.target > 0 and not w.grounding.weak for w in self.windows
+                    ),
+                    weak_targets=sum(w.grounding.weak for w in self.windows),
+                    verified_absent_hands=sum(len(w.grounding.absent) for w in self.windows),
+                    exhaustive_object_frames=sum(
+                        w.grounding.exhaustive_objects for w in self.windows
+                    ),
+                )
 
     def __len__(self) -> int:
         return len(self.windows)
@@ -480,6 +520,26 @@ class VISORDataset(Dataset):
                 "action_coverage_end_sec": torch.tensor(0.0),
             },
         }
+        if self.grounded:
+            g = window.grounding
+            labels = sample["annotations"]
+            for side in g.absent:
+                if hand_ids[g.frame][side] > 0:
+                    raise ValueError(f"Contradictory hand absence for {window.narration_id}")
+                labels["hand_instance_ids"][g.frame, side] = 0
+            exhaustive = torch.zeros(len(available), dtype=torch.bool)
+            if g.exhaustive_objects:
+                exhaustive[g.frame] = True
+            target = g.target
+            if target > 0 and not (masks[g.frame] == target).any():
+                if not g.weak:
+                    raise ValueError(f"Verified target has no valid pixels: {window.narration_id}")
+                target = -1
+            labels.update(
+                grounding_id=torch.tensor(target),
+                weak_grounding=torch.tensor(g.weak),
+                exhaustive_objects=exhaustive,
+            )
         if window.protocol_cutoff is not None:
             sample.update(sample_id=window.narration_id, protocol_cutoff_sec=window.protocol_cutoff)
         return sample

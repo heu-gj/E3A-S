@@ -19,6 +19,7 @@ class FutureEvent:
     candidate_instance_ids: tuple[int, ...] = ()
     noun_index: int | None = None
     noun_label: str | None = None
+    weak_target: bool = False
 
 
 def training_action_labels(config: RunConfig, *, include_all: bool = False) -> list[str]:
@@ -72,7 +73,7 @@ class AnticipationTargets:
         self.sparse_epic = config.data.source == "epic_visor"
         self.excluded = {label.strip().casefold() for label in config.anticipation.excluded_actions}
         self.links: dict[tuple[str, float, str], tuple[int, tuple[int, ...]]] = {}
-        if config.data.target_annotations is not None:
+        if config.data.target_annotations is not None and not self.sparse_epic:
             path = Path(config.data.target_annotations).expanduser()
             for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
@@ -114,11 +115,17 @@ class AnticipationTargets:
             if self.sparse_epic:
                 label = self.label(segments[0].label.casefold())
                 noun = segments[0].noun if self.nouns else None
+                target = (
+                    int(annotations["grounding_id"][index]) if "grounding_id" in annotations else -1
+                )
+                weak = target > 0 and bool(annotations["weak_grounding"][index])
                 events.append(
                     FutureEvent(
                         True,
                         self.verbs.get(label),
                         event_valid=False,
+                        target_instance_id=target if target > 0 else None,
+                        weak_target=weak,
                         verb_label=label,
                         noun_index=self.nouns.get(noun),
                         noun_label=noun,

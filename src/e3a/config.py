@@ -32,6 +32,8 @@ class DataConfig:
     supervise_actions: bool | None = None
     supervise_segmentation: bool | None = None
     segmentation_manifest: Path | None = None
+    epic_weak_grounding: bool = False
+    visor_auto_categories: bool = False
     visor_exhaustive_hands: bool = False
     epic_rgb_root: Path | None = None
     epic_sample_period_sec: float = 0.5
@@ -117,6 +119,7 @@ class AnticipationConfig:
     excluded_actions: list[str] = field(default_factory=lambda: ["rest", "stop"])
     event_weight: float = 1.0
     verb_weight: float = 1.0
+    weak_target_weight: float = 0.0
     target_weight: float = 1.0
     onset_weight: float = 1.0
     noun_weight: float = 1.0
@@ -137,6 +140,7 @@ class EntityLossConfig:
     box_giou: float = 2.0
     visibility: float = 1.0
     contact: float = 1.0
+    duplicate: float = 0.0
     entity_category: float = 1.0
 
 

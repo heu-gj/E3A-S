@@ -1,6 +1,6 @@
 import json
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
 
@@ -319,7 +319,31 @@ def evaluate(
                     event = events[index]
                     forecast_targets = targets
                     forecast_masks = masks[index]
-                    if event.target_instance_id is not None and (
+                    local = batch["annotations"].get("frame_local_instances")
+                    if (
+                        event.target_instance_id is not None
+                        and local is not None
+                        and bool(local[index])
+                    ):
+                        # Resolve the target in its own annotated frame. Reusing the same
+                        # slot on a different frame is legal for frame-local IDs.
+                        columns = targets.instance_ids == event.target_instance_id
+                        selected = targets.visible[:, columns].any(dim=1)
+                        visible = targets.visible & selected[:, None]
+                        forecast_masks = forecast_masks & detected[index, :, :, None, None]
+                        hand_count = (
+                            outputs["hand_visible"].shape[-1] if "hand_visible" in outputs else 0
+                        )
+                        if hand_count:
+                            hand_ids = batch["annotations"]["hand_instance_ids"][index].to(device)
+                            visible = visible & ~torch.isin(targets.instance_ids, hand_ids)
+                        matched = match_track_slots(
+                            forecast_masks[:, hand_count:],
+                            replace(targets, visible=visible),
+                            config.iou_threshold,
+                        )
+                        track_slots = {k: v + hand_count for k, v in matched.items()}
+                    elif event.target_instance_id is not None and (
                         new_frames is not None or forecast_support is not None
                     ):
                         if new_frames is not None:

@@ -177,7 +177,10 @@ def test_original_mp4_and_exact_visor_alignment(unified_clip):
     assert sample["annotations"]["hand_instance_ids"].tolist() == [[-1, -1]] * 7 + [[1, 0]]
 
 
-def test_end_to_end_unified_training_with_narrow_omega(unified_clip, monkeypatch, tmp_path):
+@pytest.mark.parametrize("grounded", [True, False])
+def test_end_to_end_unified_training_with_narrow_omega(
+    unified_clip, monkeypatch, tmp_path, grounded
+):
     from e3a.data.loader import build_dataloader
     from e3a.evaluation.loop import evaluate
     from e3a.experiments import anticipation_targets
@@ -188,6 +191,18 @@ def test_end_to_end_unified_training_with_narrow_omega(unified_clip, monkeypatch
     unified_clip.model.backbone_embed_dim = 64
     torch.manual_seed(3)
     cfg = unified_clip
+    if grounded:
+        cfg.data.target_annotations = tmp_path / "links.jsonl"
+        cfg.data.target_annotations.write_text(
+            json.dumps(
+                {
+                    "sample_id": "clip",
+                    "image": "P01_01_frame_0000000017.jpg",
+                    "target_object_id": "b",
+                }
+            )
+        )
+        cfg.anticipation.target_weight = 1.0
     cfg.model.action_labels = ["1", "2"]
     cfg.model.noun_labels = ["4", "5"]
     cfg.model.entity_num_classes = 6
@@ -215,6 +230,8 @@ def test_end_to_end_unified_training_with_narrow_omega(unified_clip, monkeypatch
         anticipation_targets=anticipation_targets(cfg, cfg.model, None),
         anticipation_config=cfg.anticipation,
     )
+    if grounded:
+        assert result.loss_counts["future_target"] == 1
     for key in ("future_action", "entity_category", "visibility", "contact"):
         assert np.isfinite(result.losses[key])
     for block in model.entity_interactions.values():
@@ -231,6 +248,8 @@ def test_end_to_end_unified_training_with_narrow_omega(unified_clip, monkeypatch
         output_path,
         anticipation_targets=anticipation_targets(cfg, cfg.model, None),
     ).metrics
+    if grounded:
+        assert metrics["future_target_count"] == 1
     assert metrics["hand_visible_count"] == metrics["hand_absent_count"] == 1
     assert metrics["epic_dataset_annotated_frame_occurrences"] == 1
     records = [json.loads(row) for row in output_path.read_text().splitlines()]
@@ -250,3 +269,133 @@ def test_checkpoint_width_is_restored_and_validated():
     old["backbone_embed_dim"] = 1024
     with pytest.raises(ValueError, match="width"):
         checkpoint_model_config(ModelConfig(), state)
+
+
+def test_grounded_gradients_and_duplicate_suppression():
+    from e3a.config import AnticipationConfig
+    from e3a.data.anticipation import FutureEvent
+
+    ids = torch.tensor([[[[1, 0], [0, 0]]]])
+    ann = {
+        "instance_map": ids,
+        "pixel_valid": ids >= 0,
+        "mask_available": torch.tensor([[True]]),
+        "frame_local_instances": torch.tensor([True]),
+        "hand_instance_ids": torch.tensor([[[0, -1]]]),
+    }
+    masks = torch.full((1, 1, 5, 2, 2), -5.0)
+    masks[0, 0, 2:4, 0, 0] = 5
+    vis = torch.zeros(1, 1, 5, requires_grad=True)
+    scores = torch.tensor([[-torch.inf, -torch.inf, 0.0, 0.0, 0.0, 4.0]], requires_grad=True)
+    pred = {
+        "hand_visible": vis[:, :, :2] > 0,
+        "visibility_logits": vis,
+        "mask_logits": masks,
+        "boxes_cxcywh": torch.full((1, 1, 5, 4), 0.5),
+        "future_target_logits": scores,
+        "future_verb_logits": torch.zeros(1, 6, 2),
+        "future_onset_sec": torch.zeros(1, 6, 2),
+        "future_event_logits": torch.zeros(1),
+    }
+
+    def objective():
+        return compute_entity_loss(
+            pred,
+            ann,
+            EntityLossConfig(duplicate=0.1),
+            future_events=[FutureEvent(True, 0, event_valid=False, target_instance_id=1)],
+            future_config=AnticipationConfig(),
+        )
+
+    loss = objective()
+    slot = int(loss.reservations[0][1].item())
+    assert slot in (2, 3)
+    assert loss.future_counts["duplicate"] == 1
+    loss.total.backward()
+    assert scores.grad[0, slot] < 0 and scores.grad[0, -1] > 0
+    assert vis.grad[0, 0, 0] > 0 and vis.grad[0, 0, 1] == 0
+    assert vis.grad[0, 0, 5 - slot] > 0 and vis.grad[0, 0, 4] == 0
+    with torch.no_grad():
+        scores[0, -1] = 0
+        scores[0, slot] = 4
+    assert objective().total < loss.total
+
+
+def test_epic_verified_and_weak_targets(unified_clip, tmp_path):
+    from e3a.data.loader import build_dataloader
+    from e3a.experiments import anticipation_targets, data_sources, resolve_model_config
+
+    cfg = load_config(
+        ROOT / "configs",
+        overrides=[
+            "experiment=epic_grounded",
+            "device=cpu",
+            "loader.num_workers=0",
+            "loader.pin_memory=false",
+        ],
+    )
+    csv = tmp_path / "EPIC_100_train.csv"
+    csv.write_text(
+        csv.read_text().replace("noun_class", "noun_class,noun").replace(",2,5", ",2,5,cup")
+    )
+    model, _ = resolve_model_config(cfg, data_sources(cfg))
+    assert model.entity_num_classes == 301
+
+    def event(split):
+        batch = next(iter(build_dataloader(cfg, split=split)))
+        return anticipation_targets(cfg, model, None)(batch)[0], batch["annotations"]
+
+    weak, _ = event("train")
+    assert weak.weak_target and weak.target_instance_id == 2
+    (tmp_path / "EPIC_100_validation.csv").write_text(csv.read_text())
+    assert event("val")[0].target_instance_id is None
+    link = tmp_path / "target.jsonl"
+    cfg.data.target_annotations = link
+    row = {
+        "sample_id": "clip",
+        "image": "P01_01_frame_0000000017.jpg",
+        "target_object_id": "b",
+        "absent_hands": ["right"],
+        "exhaustive_objects": True,
+    }
+    link.write_text(json.dumps(row))
+    target, ann = event("train")
+    assert not target.weak_target and target.target_instance_id == 2
+    assert ann["hand_instance_ids"][0, -1].tolist() == [1, 0]
+    assert ann["exhaustive_objects"].sum() == 1
+    link.write_text(json.dumps(dict(row, image="future.jpg")))
+    with pytest.raises(ValueError, match="outside"):
+        event("train")
+
+
+def test_target_recall_uses_marginals_and_excludes_weak_links():
+    from e3a.data.anticipation import FutureEvent
+    from e3a.evaluation.anticipation import AnticipationMetrics, decode_forecasts
+
+    ids = torch.tensor([[[[1, 0], [0, 0]]]])
+    labels = {
+        "instance_map": ids,
+        "pixel_valid": ids >= 0,
+        "mask_available": torch.tensor([[True]]),
+    }
+    targets = build_entity_targets(labels, 0, "cpu")
+    outputs = {
+        "future_event_logits": torch.tensor([-100.0]),
+        "future_target_logits": torch.tensor([[-torch.inf, -torch.inf, 1.0, 0.9, -2.0]]),
+        "future_verb_logits": torch.tensor(
+            [[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [10.0, 0.0], [0.0, 0.0]]]
+        ),
+        "future_onset_sec": torch.zeros(1, 5, 2),
+    }
+    forecast = decode_forecasts(outputs, ("take", "put"))[0]
+    assert forecast.target_slot == 3
+    assert forecast.ranked_targets[:2] == (2, 3)
+    stats = AnticipationMetrics()
+    for weak in (False, True):
+        event = FutureEvent(True, 0, event_valid=False, target_instance_id=1, weak_target=weak)
+        stats.update(forecast, event, ("take", "put"), ids[0], targets, 0.5, {1: 3})
+    metrics = stats.compute()
+    assert metrics["future_target_count"] == 1
+    assert metrics["future_target_recall_at_1"] == 0
+    assert metrics["future_target_recall_at_5"] == 1
+    assert metrics["future_joint_accuracy"] == 1

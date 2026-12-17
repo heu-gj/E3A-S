@@ -23,4 +23,4 @@ if [[ "$resume" == 0 && ! -f "${VGGT_OMEGA_CHECKPOINT:-}" ]]; then
     exit 1
 fi
 exec python -m torch.distributed.run --standalone --nproc-per-node="${NPROC_PER_NODE:-2}" \
-    tools/run.py train experiment=epic_unified_visor "$@"
+    tools/run.py train "experiment=${E3A_EXPERIMENT:-epic_unified_visor}" "$@"

@@ -87,3 +87,28 @@ python tools/run.py train experiment=epic_unified model.num_hand_queries=0 outpu
 安装项目后，在仓库根目录运行 `python tools/check_datasets.py`。该脚本在 CPU 上逐个检查 EPIC 训练和验证划分，统计包含至少一帧精确匹配标注的窗口数，并各解码一个窗口。正例手帧数和前景像素数仅代表抽样窗口。未命中的验证窗口仍用于动作评估。
 
 脚本独立检查 `HOI4D_ROOT`（默认 `/data2/gaojia/datasets/HOI4D`），按相对序列路径匹配文件。每段优先读取 `2Dseg/mask`，其中没有 PNG 时尝试 `2Dseg/shift_mask`，按原调色板解析。请叠图核对后再使用新布局训练。深度计数仅包含预期位置的 AVI，分卷不会自动解压。HOI4D 的检查结果独立于 EPIC + VISOR 训练，后者不需要深度文件。
+
+## EPIC 实例监督实验
+
+`epic_grounded` 继承双卡配置，使用独立输出目录 `outputs/epic_grounded`，保留 `epic_unified_visor` 用于对照。类别头大小按训练划分所选视频的 VISOR 原始 class_id 最大值加一确定，与 EPIC noun_class 分开。更换类别头后从预训练骨干开新实验。
+
+在已安装依赖的环境中设置上文的 VGGT_OMEGA_CHECKPOINT，然后执行
+
+```bash
+python tools/check_datasets.py
+python -m torch.distributed.run --standalone --nproc-per-node=2 tools/check_ddp.py
+E3A_EXPERIMENT=epic_grounded bash tools/train_epic_visor.sh training.epochs=1
+```
+
+### 监督来源
+
+- 训练时，EPIC CSV 的 noun 与历史帧中非手物体的 VISOR name 去首尾空格、忽略大小写后精确匹配。以最近一次出现该名称的已标注帧为准，同帧有多个同名候选时跳过。名称只参与构造标签。此启发式不能确认未来接触的是同一实例。损失 future_weak_target 权重为 0.2，可用 data.epic_weak_grounding=false 关闭。
+- 可选的 EPIC_TARGETS 指向人工核对的 JSONL 文件，每个 narration_id 至多一行。sample_id 对应 EPIC 的 narration_id。image 必须来自当前观测窗口内精确映射的 VISOR 标注帧。target_object_id 是该帧 VISOR JSON 中物体的 id。指定人工记录时，该窗口不再使用名称弱标签。以下仅演示格式，实际值需核对原图、掩码和动作。
+
+```json
+{"sample_id":"P01_01_42","image":"P01_01_frame_0000001234.jpg","target_object_id":"b","absent_hands":["right"],"exhaustive_objects":false}
+```
+
+- target_object_id、absent_hands 和 exhaustive_objects 可以分别省略。只把确认未出现的手列入 absent_hands。仅当所有可见物体都已标出时填写 exhaustive_objects=true。其他未匹配物体保持未知。若未匹配物体的二值掩码与已匹配物体真值的 IoU 至少为 0.8，会对重复查询施加可见性惩罚，权重为 0.1。该项可用 training.loss.duplicate=0 关闭。
+- 人工目标损失 future_target 权重为 1。训练沿用分割的逐帧指派。验证按目标所在帧的 IoU 匹配，排除手槽。future_target_recall_at_1 和 future_target_recall_at_5 使用目标边缘概率排名，场景选项占用名次。future_target_accuracy 仍按目标与动词的联合最大概率计算。没有人工目标时，定位指标为空，观察 future_target_count。模型选择沿用动作 Top-5 宏召回率。
+- 核对自检中的 weak_targets、verified_targets、links_outside_windows 和训练日志中的 loss_counts。自检统计候选窗口，实际损失还要求掩码缩放后存在可匹配像素。EPIC_TARGETS 可同时包含训练及验证记录，按各自 sample_id 读取。保留原始划分，避免同一视频出现在训练和验证中。

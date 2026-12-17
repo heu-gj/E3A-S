@@ -47,8 +47,10 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
         raise ValueError("image_size must contain a positive (height, width).")
     if min(data.frames_per_window, data.frame_stride, data.window_stride) < 1:
         raise ValueError("Window length and strides must be positive.")
-    if data.source != "hoi4d" and (data.include_depth or data.target_annotations is not None):
-        raise ValueError("Registered depth and verified target links use the HOI4D format.")
+    if data.source != "hoi4d" and data.include_depth:
+        raise ValueError("Registered depth requires HOI4D.")
+    if data.source not in {"hoi4d", "epic_visor"} and data.target_annotations is not None:
+        raise ValueError("Verified targets require HOI4D or EPIC VISOR.")
     if data.source in {"visor", "epic_visor"}:
         if data.paired_windows:
             raise ValueError("VISOR manual masks supply frame-level instances for E3A.")

@@ -102,6 +102,7 @@ def prediction_records(
                 }
                 if hand_count:
                     record["forecast"]["target_slot"] = forecast.target_slot
+                    record["forecast"]["ranked_targets"] = forecast.ranked_targets
                     record["forecast"]["grounded_verb"] = forecast.grounded_verb.removeprefix(
                         prefix
                     )

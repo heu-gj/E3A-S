@@ -80,7 +80,12 @@ def resolve_model_config(
         name: loaders[name].dataset if loaders is not None else build_dataset(source, "train")
         for name, source in action_sources.items()
         if source.data.source == "epic_visor"
-        and (not labels or config.anticipation.predict_nouns and not nouns)
+        and (
+            not labels
+            or config.anticipation.predict_nouns
+            and not nouns
+            or source.data.visor_auto_categories
+        )
     }
     if action_sources and not labels:
         combined = set()
@@ -130,8 +135,19 @@ def resolve_model_config(
             raise ValueError("No labeled training actions found for action segmentation.")
     if seg_labels and not config.segmentation.enabled:
         raise ValueError("Segmentation labels require segmentation.enabled=true.")
+    classes = config.model.entity_num_classes
+    if any(source.data.visor_auto_categories for source in sources.values()):
+        if len(sources) != 1 or not epic:
+            raise ValueError("Automatic VISOR categories require a single EPIC training source.")
+        classes = max(classes, next(iter(epic.values())).category_count)
+        if not 1 <= classes <= 4096:
+            raise ValueError(f"Check VISOR class IDs: inferred {classes} categories.")
     architecture = replace(
-        config.model, action_labels=labels, noun_labels=nouns, segmentation_labels=list(seg_labels)
+        config.model,
+        entity_num_classes=classes,
+        action_labels=labels,
+        noun_labels=nouns,
+        segmentation_labels=list(seg_labels),
     )
     if any(
         not any(label.startswith(f"{namespace}/") for label in labels)
