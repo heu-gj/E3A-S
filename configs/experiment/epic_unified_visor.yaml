@@ -4,7 +4,9 @@ defaults:
   - _self_
 
 data:
-  root: ${oc.env:VISOR_ROOT}
+  root: ${oc.env:VISOR_ROOT,/data2/gaojia/datasets/EPIC-VISOR/VISOR}
+  epic_annotations: ${oc.env:EPIC_ANNOTATIONS,/data2/gaojia/code/epic-kitchen/epic-kitchens-100-annotations}
+  epic_rgb_root: ${oc.env:EPIC_RGB_ROOT,/data2/gaojia/datasets/EPIC-KITCHENS}
 loader:
   batch_size: 1
   num_workers: 2

@@ -2,11 +2,13 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
 
 from e3a.config import load_config
 from e3a.data.collate import collate_hoi4d
+from e3a.data.datasets.hoi4d import motion_mask_dir
 from e3a.data.datasets.hoi4d_annotations import (
     ActionSegment,
     read_action_segments,
@@ -94,3 +96,20 @@ def test_legacy_action_and_missing_action_remain_distinct_after_collation(tmp_pa
     batch = collate_hoi4d(samples)
     assert batch["rgb"].shape == (2, 2, 3, 4, 4)
     assert batch["annotations"]["action_segments"] == [action_segments, None]
+
+
+def test_shift_mask_fallback_and_palette(tmp_path):
+    primary = tmp_path / "2Dseg/mask"
+    shifted = primary.with_name("shift_mask")
+    primary.mkdir(parents=True)
+    shifted.mkdir()
+    path = shifted / "00164.png"
+    Image.new("RGB", (2, 2), (128, 0, 0)).save(path)
+    assert motion_mask_dir(tmp_path) == shifted
+    _, ids = read_motion_mask(path, "C1", (2, 2), (2, 2))
+    assert (ids == 1).all()
+    Image.new("L", (2, 2), 1).save(path)
+    with pytest.raises(ValueError, match="encoding"):
+        read_motion_mask(path, "C1", (2, 2), (2, 2))
+    Image.new("RGB", (2, 2)).save(primary / path.name)
+    assert motion_mask_dir(tmp_path) == primary

@@ -31,6 +31,14 @@ class _Sequence:
     segmentation: SegmentationRecording | None
 
 
+def motion_mask_dir(annotation_dir: Path) -> Path:
+    base = annotation_dir / "2Dseg"
+    primary = base / "mask"
+    if not any(primary.glob("*.png")) and (base / "shift_mask").is_dir():
+        return base / "shift_mask"
+    return primary
+
+
 class HOI4DDataset(Dataset[dict[str, Any]]):
     """Read observation windows from the extracted HOI4D release."""
 
@@ -122,7 +130,7 @@ class HOI4DDataset(Dataset[dict[str, Any]]):
                 sequence_id=sequence_id,
                 category=sequence_path.parts[2],
                 rgb_path=rgb_path,
-                mask_dir=annotation_dir / "2Dseg/mask",
+                mask_dir=motion_mask_dir(annotation_dir),
                 depth_path=depth_path if read_depth else None,
                 fps=fps,
                 source_size=source_size,

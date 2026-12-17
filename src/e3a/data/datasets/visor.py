@@ -17,15 +17,18 @@ from ..video import read_frames, video_info
 from .hoi4d_annotations import ActionSegment
 
 
-def _video_folders(root: Path, split: str) -> dict[str, Path]:
+def _video_files(root: Path, split: str) -> dict[str, list[Path]]:
     folder = root / "GroundTruth-SparseAnnotations/rgb_frames" / split
-    videos = {}
-    for path in sorted(folder.glob("*/*")):
-        if not path.is_dir() or path.name.startswith("."):
-            continue
-        if path.name in videos:
-            raise ValueError(f"Duplicate VISOR video folder in {split}: {path.name}")
-        videos[path.name] = path
+    videos = defaultdict(list)
+    for pattern in ("*/*_frame_*.jpg", "*/*/*_frame_*.jpg"):
+        for image in folder.glob(pattern):
+            video, _, number = image.stem.partition("_frame_")
+            participant = video.split("_", 1)[0]
+            if number.isdigit() and image.parent in (
+                folder / participant,
+                folder / participant / video,
+            ):
+                videos[video].append(image)
     return videos
 
 
@@ -126,9 +129,9 @@ class _Frame:
     visor_image: Path | None
 
 
-def _visor_images(folder: Path, video: str, mapping: dict | None) -> dict[int, Path]:
+def _visor_images(files: list[Path], mapping: dict | None) -> dict[int, Path]:
     images = {}
-    for image in sorted(folder.glob(f"{video}_frame_*.jpg")):
+    for image in sorted(files):
         name = mapping.get(image.name) if mapping is not None else image.name
         if name is not None and (index := _frame_index(name)) >= 1:
             images.setdefault(index, image)
@@ -249,24 +252,24 @@ class VISORDataset(Dataset):
             and (split != "train" or not config.epic_use_visor_train_only)
         ):
             media_splits = ("train", "val")
-        video_folders = {}
+        video_files = {}
         if root is None:
             media_splits = ()
         for media_split in media_splits:
-            for video, path in _video_folders(root, media_split).items():
-                if video in video_folders:
+            for video, files in _video_files(root, media_split).items():
+                if video in video_files:
                     raise ValueError(f"VISOR video {video} appears in multiple media splits.")
-                video_folders[video] = media_split, path
-        if not video_folders and not self.dense_rgb:
+                video_files[video] = media_split, files
+        if not video_files and not self.dense_rgb:
             raise FileNotFoundError(
                 f"No extracted VISOR RGB folders below {root}. Expected "
-                "GroundTruth-SparseAnnotations/rgb_frames/<split>/<participant>/<video>/*.jpg."
+                "GroundTruth-SparseAnnotations/rgb_frames/<split>/<participant>/[<video>/]*.jpg."
             )
         self.image_size = tuple(config.image_size) if config.image_size is not None else None
         self.windows: list[_Observation] = []
         self.action_labels: set[str] = set()
         self.noun_labels: set[str] = set()
-        self.coverage = {"rgb_videos": len(video_folders)}
+        self.coverage = {"rgb_videos": len(video_files)}
         epic = Path(config.epic_annotations).expanduser()
         fps = {row["video_id"]: float(row["fps"]) for row in _csv(epic / "EPIC_100_video_info.csv")}
         mapping = (
@@ -285,7 +288,7 @@ class VISORDataset(Dataset):
             for row in _csv(epic / f"EPIC_100_{csv_split}.csv"):
                 actions[row["video_id"]].append(row)
             self.coverage["official_actions"] = sum(map(len, actions.values()))
-            available = video_folders.keys() & actions.keys()
+            available = video_files.keys() & actions.keys()
             if self.dense_rgb:
                 period = config.epic_sample_period_sec
                 if not math.isfinite(period) or period <= 0 or config.frame_stride != 1:
@@ -302,7 +305,7 @@ class VISORDataset(Dataset):
                 if split == "train" and config.epic_use_visor_train_only:
                     if root is None:
                         raise ValueError("Set VISOR root for joint EPIC/VISOR training.")
-                    available.intersection_update(video_folders)
+                    available.intersection_update(video_files)
                 self.coverage.update(
                     rgb_videos=len(rgb_folders), insufficient_history=0, missing_rgb_windows=0
                 )
@@ -317,7 +320,7 @@ class VISORDataset(Dataset):
                 len(actions[video]) for video in selected
             )
         else:
-            selected = sequence_ids or list(video_folders)
+            selected = sequence_ids or list(video_files)
             if config.hold_out_epic_eval and split != "test":
                 held_out = {
                     row["video_id"]
@@ -329,12 +332,12 @@ class VISORDataset(Dataset):
                 selected = [video for video in selected if video not in held_out]
 
         for video in selected:
-            if video not in video_folders and not self.dense_rgb:
+            if video not in video_files and not self.dense_rgb:
                 raise ValueError(f"Extracted VISOR RGB missing for {split} video {video!r}.")
-            media_split, folder = video_folders.get(video, (None, None))
+            media_split, files = video_files.get(video, (None, None))
             path = (
                 root / "GroundTruth-SparseAnnotations/annotations" / media_split / f"{video}.json"
-                if folder is not None
+                if files is not None
                 else None
             )
             if not self.dense_rgb and not path.exists() and media_split != "test":
@@ -345,8 +348,8 @@ class VISORDataset(Dataset):
             if rate is None or not math.isfinite(rate) or rate <= 0:
                 raise ValueError(f"No valid FPS in EPIC-100 video metadata for {video!r}.")
             images = (
-                _visor_images(folder, video, mapping.get(video, {}) if epic_protocol else None)
-                if folder is not None
+                _visor_images(files, mapping.get(video, {}) if epic_protocol else None)
+                if files is not None
                 else {}
             )
             if self.dense_rgb:

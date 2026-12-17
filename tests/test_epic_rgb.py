@@ -64,10 +64,13 @@ def test_time_grid_does_not_enter_gap_or_duplicate_missing_frames(epic_rgb):
     assert rgb_root == str(epic_rgb.data.epic_rgb_root)
 
 
-def test_dense_masks_require_exact_mapping_and_use_visor_grid(epic_rgb, tmp_path):
+@pytest.mark.parametrize("nested", [True, False])
+def test_dense_masks_require_exact_mapping_and_use_visor_grid(epic_rgb, tmp_path, nested):
     root = tmp_path / "visor"
     epic_rgb.data.root = root
     folder = root / "GroundTruth-SparseAnnotations/rgb_frames/train/P01/P01_01"
+    if not nested:
+        folder = folder.parent
     folder.mkdir(parents=True)
     name = "P01_01_frame_0000000005.jpg"
     assert cv2.imwrite(str(folder / name), np.zeros((8, 8, 3), dtype=np.uint8))

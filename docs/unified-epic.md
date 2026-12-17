@@ -31,7 +31,7 @@ python tools/run.py val experiment=epic_unified --checkpoint outputs/epic_unifie
 ```bash
 export EPIC_RGB_ROOT=/data2/gaojia/datasets/EPIC-KITCHENS
 export EPIC_ANNOTATIONS=/data2/gaojia/code/epic-kitchen/epic-kitchens-100-annotations
-export VISOR_ROOT=/data2/gaojia/datasets/EPIC-VISOR/parts
+export VISOR_ROOT=/data2/gaojia/datasets/EPIC-VISOR/VISOR
 export VGGT_OMEGA_CHECKPOINT=/path/to/vggt_omega_1b_512.pt
 export CUDA_VISIBLE_DEVICES=0,1
 python -m torch.distributed.run --standalone --nproc-per-node=2 tools/check_ddp.py
@@ -41,7 +41,7 @@ bash tools/train_epic_visor.sh training.epochs=5 training.log_every=20
 通信自检无需数据或预训练权重。它用两个进程比较分布式更新和手算梯度，覆盖单卡缺标、整步无监督、有效标注数不同和最后一批不足两卡。CPU 可在自检命令末尾追加 `--device cpu`。
 
 - 启动脚本使用单机 torchrun。每张卡一个模型副本，当前默认每卡一个窗口，每步通常共两个窗口。增加并行进程数可设置 `NPROC_PER_NODE`。如果单卡显存不足，多卡数据并行仍然要求每张卡能容纳完整模型和本地批次。
-- VISOR 根目录要包含 `frame_mapping.json`、`GroundTruth-SparseAnnotations/annotations/train/P01_01.json` 及对应的 `GroundTruth-SparseAnnotations/rgb_frames/train/P01/P01_01/*.jpg`。视频 ID 以实际子集为准。压缩包需要解压。未对齐帧不提供掩码负例。启动日志中检查 `annotated_frame_occurrences`，每轮检查 `metrics.json` 中的 `loss_counts`。若只抽很少的批次，可能碰不到任何掩码，此时严格模式会报错，需增加采样批次。
+- VISOR 根目录要包含 `frame_mapping.json`、`GroundTruth-SparseAnnotations/annotations/train/P01_01.json` 及对应的 `GroundTruth-SparseAnnotations/rgb_frames/train/P01/P01_01/*.jpg` 或 `GroundTruth-SparseAnnotations/rgb_frames/train/P01/P01_01_frame_*.jpg`。视频 ID 以实际子集为准。压缩包需要解压。未对齐帧不提供掩码负例。启动日志中检查 `annotated_frame_occurrences`，每轮检查 `metrics.json` 中的 `loss_counts`。若只抽很少的批次，可能碰不到任何掩码，此时严格模式会报错，需增加采样批次。
 - 训练按轮次打乱，最后一批不补重复样本。某一进程没有标注时仍参加梯度同步。每个损失项按所有进程的有效标注数归一化。全局无监督时不更新优化器。多来源任务保持原有加权循环取样策略。
 - EPIC 验证按原顺序分片，对各类别的样本数和命中数求和后计算宏召回率。`evaluation.max_batches` 限制全局验证批次数。`training.max_batches_per_epoch` 限制每轮同步训练步数。需要完整录像的动作分割验证保留完整序列。测试预测由主进程顺序导出。
 - 只有主进程写 `config.yaml`、`metrics.json`、`last.pt` 和 `best.pt`。每轮结束保存一次。恢复训练需使用相同的进程数、数据路径和优化配置，`training.epochs` 填目标总轮数。验证和测试可用单卡。若主机内存紧张，设置 `loader.num_workers=0`。
@@ -81,3 +81,9 @@ python tools/run.py train experiment=epic_unified model.num_hand_queries=0 outpu
 ```
 
 运行 `python -m pytest -q tests/test_unified.py` 检查合成 MP4 取帧、稀疏标注对齐、缺标、遮挡、梯度和预测导出。端到端测试使用缩小宽度的 VGGT-Ω 和随机初始化权重。模型宽度随检查点保存。官方预训练模型保持默认的 `model.backbone_embed_dim=1024`，仅在小规模接口测试时使用 64。
+
+## 数据自检
+
+安装项目后，在仓库根目录运行 `python tools/check_datasets.py`。该脚本在 CPU 上逐个检查 EPIC 训练和验证划分，统计包含至少一帧精确匹配标注的窗口数，并各解码一个窗口。正例手帧数和前景像素数仅代表抽样窗口。未命中的验证窗口仍用于动作评估。
+
+脚本独立检查 `HOI4D_ROOT`（默认 `/data2/gaojia/datasets/HOI4D`），按相对序列路径匹配文件。每段优先读取 `2Dseg/mask`，其中没有 PNG 时尝试 `2Dseg/shift_mask`，按原调色板解析。请叠图核对后再使用新布局训练。深度计数仅包含预期位置的 AVI，分卷不会自动解压。HOI4D 的检查结果独立于 EPIC + VISOR 训练，后者不需要深度文件。

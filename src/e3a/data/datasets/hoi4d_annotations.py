@@ -104,6 +104,9 @@ def read_motion_mask(
     for index, color in enumerate(_PALETTE[: len(labels)]):
         parts[cv2.inRange(rgb, color, color) != 0] = index
 
+    if path.parent.name == "shift_mask" and (parts < 0).any() and not (parts > 0).any():
+        raise ValueError(f"No recognized HOI4D foreground colors in {path}. Check mask encoding.")
+
     if source_size != image_size:
         height, width = image_size
         resized = cv2.resize(parts, (width, height), interpolation=cv2.INTER_NEAREST)

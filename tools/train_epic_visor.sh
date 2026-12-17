@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export EPIC_RGB_ROOT="${EPIC_RGB_ROOT:-/data2/gaojia/datasets/EPIC-KITCHENS}"
 export EPIC_ANNOTATIONS="${EPIC_ANNOTATIONS:-/data2/gaojia/code/epic-kitchen/epic-kitchens-100-annotations}"
-export VISOR_ROOT="${VISOR_ROOT:-/data2/gaojia/datasets/EPIC-VISOR/parts}"
+export VISOR_ROOT="${VISOR_ROOT:-/data2/gaojia/datasets/EPIC-VISOR/VISOR}"
 for item in "$EPIC_RGB_ROOT" "$EPIC_ANNOTATIONS"/EPIC_100_{train,validation,video_info}.csv \
     "$VISOR_ROOT/frame_mapping.json" "$VISOR_ROOT/GroundTruth-SparseAnnotations/"{annotations,rgb_frames}/train; do
     if [[ ! -e "$item" ]]; then
