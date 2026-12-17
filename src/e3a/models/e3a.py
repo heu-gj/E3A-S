@@ -23,7 +23,7 @@ from .heads.action_segmentation import ActionSegmentationHead
 from .heads.anticipation import AnticipationHead
 from .heads.coarse_geometry import CoarseGeometryHead
 from .heads.forecast_history import ForecastHistory
-from .heads.relation import EntityRelationHead
+from .heads.relation import CompactRelationHead, EntityRelationHead
 
 
 class E3A(nn.Module):
@@ -139,8 +139,9 @@ class E3A(nn.Module):
             if self.segmentation_labels
             else None
         )
+        relation_type = CompactRelationHead if config.compact_relations else EntityRelationHead
         self.relation_head = (
-            EntityRelationHead(
+            relation_type(
                 config.entity_dim,
                 predict_contact=config.predict_contact,
                 pair_bias=config.entity_pair_bias,

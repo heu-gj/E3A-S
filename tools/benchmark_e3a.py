@@ -32,6 +32,7 @@ class Case:
     width: int = 768
     objects: int = 64
     detail: bool = True
+    compact: bool = False
 
 
 def cases(sweep):
@@ -40,6 +41,7 @@ def cases(sweep):
         return [base]
     return [
         base,
+        replace(base, compact=True),
         replace(base, detail=False),
         replace(base, objects=32),
         replace(base, objects=32, detail=False),
@@ -174,7 +176,12 @@ def benchmark(case, cfg, prepared, uid, args, row):
     device = torch.device(args.device)
     cuda = device.type == "cuda"
     batch["rgb"] = batch["rgb"].to(device)
-    arch = replace(arch, num_entity_queries=case.objects + 2, refine_masks=case.detail)
+    arch = replace(
+        arch,
+        num_entity_queries=case.objects + 2,
+        refine_masks=case.detail,
+        compact_relations=case.compact,
+    )
     torch.manual_seed(cfg.training.seed)
     model = E3A(arch).to(device)
     configure_backbone(model, cfg.training, epoch=1)
@@ -255,7 +262,9 @@ def benchmark(case, cfg, prepared, uid, args, row):
 
 
 def summary(rows):
-    print("T  HxW      Obj Detail  VGGTms  E3Ams  P95ms  Win/s  InferMiB  StepMs  TrainMiB  GFLOPs")
+    print(
+        "T  HxW      Obj Detail Slim  VGGTms  E3Ams  P95ms  Win/s  InferMiB  StepMs  TrainMiB  GFLOPs"
+    )
 
     def number(value):
         return "-" if value is None else f"{value:.1f}"
@@ -275,7 +284,7 @@ def summary(rows):
             row.get("estimated_forward_gflops"),
         ]
         print(
-            f"{row['frames']:2} {shape:9} {row['objects']:3} {row['detail']!s:6}",
+            f"{row['frames']:2} {shape:9} {row['objects']:3} {row['detail']!s:6} {row['compact']!s:5}",
             " ".join(f"{number(value):7}" for value in values),
             "OOM" if "oom" in row else "",
         )
@@ -284,7 +293,7 @@ def summary(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
-    parser.add_argument("--sweep", action="store_true", help="Compare seven one-window settings")
+    parser.add_argument("--sweep", action="store_true", help="Compare eight one-window settings")
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--train-runs", type=int, default=3)

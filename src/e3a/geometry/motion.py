@@ -3,12 +3,18 @@ from torch import Tensor
 from torch.nn import functional as F
 
 
-def pair_features(centers: Tensor, valid: Tensor, timestamps: Tensor) -> Tensor:
-    """Directed 3D offsets, distance and closing speed in units of window scale."""
+def window_scale(centers: Tensor, valid: Tensor) -> Tensor:
+    """Median valid radius from the first camera per window."""
     centers = centers.float().masked_fill(~valid.unsqueeze(-1), 0)
     radii = centers.detach().norm(dim=-1).masked_fill(~valid, torch.nan)
     scale = radii.flatten(1).nanmedian(dim=1).values.nan_to_num(nan=1.0).clamp_min(1e-6)
-    points = centers / scale[:, None, None, None]
+    return scale
+
+
+def pair_features(centers: Tensor, valid: Tensor, timestamps: Tensor) -> Tensor:
+    """Directed 3D offsets, distance and closing speed in units of window scale."""
+    scale = window_scale(centers, valid)
+    points = centers.float().masked_fill(~valid.unsqueeze(-1), 0) / scale[:, None, None, None]
     delta = points.unsqueeze(-3) - points.unsqueeze(-2)
     distance = delta.norm(dim=-1)
     neighbors = ~torch.eye(valid.shape[-1], device=valid.device, dtype=torch.bool)

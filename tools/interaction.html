@@ -1,0 +1,85 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>E3A · 三维交互</title>
+<style>
+*{box-sizing:border-box}body{background:#0a1019;color:#e9eef5;font:15px/1.6 system-ui;margin:0 auto;padding:3vw;max-width:1640px}
+header,footer,.bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap}header{justify-content:space-between}
+strong{color:#67dfb9;letter-spacing:3px}h1{font-size:24px;font-weight:550;margin:4px 0 16px}
+main{display:grid;grid-template-columns:36% 1fr;gap:16px;margin:16px 0}
+article,aside{min-width:0;background:#111b29;border:1px solid #243447;border-radius:14px;padding:16px}
+img,canvas{width:100%;border-radius:8px;background:#080e16;display:block}
+canvas{height:clamp(310px,32vw,560px);cursor:grab;touch-action:none;margin:12px 0}
+small,span{color:#a0b3c9}small{display:block;font-size:13px;margin:5px 0 10px}
+button,select{background:#203043;color:#eee;border:1px solid #36506b;border-radius:7px;padding:8px 14px;cursor:pointer}
+button:hover{background:#36506b}input{accent-color:#67dfb9;flex:1;min-width:100px}b{color:#ffc23d}
+output{font-variant-numeric:tabular-nums}#hands{display:flex;gap:14px;flex-wrap:wrap}#actions{color:#e4eaf2}
+@media(max-width:800px){main{grid-template-columns:1fr}}
+</style>
+<header><div><strong>E3A　/　3D</strong><h1>手与物体的空间关系</h1></div><span id="sample"></span></header>
+<div class="bar"><span>窗口末端预测 · 动作前 3</span><div id="actions"></div></div>
+<main><aside><small>历史观测帧</small><img id="rgb" alt="输入图像"><small>分割预测　蓝 左手　红 右手　绿 物体　黄 预测目标</small><img id="overlay" alt="预测掩码"></aside>
+<article><div class="bar"><b id="target"></b><span>测量对象</span><select id="slot"></select><button id="reset">重置视角</button></div>
+<canvas id="view"></canvas>
+<div id="hands"></div><small>拖动旋转 · 滚轮缩放　实线代表预测接触，虚线连接手与测量对象。轨迹按同一 Query 连线，可能发生身份切换。</small></article></main>
+<footer><button id="play">播放</button><input type="range" id="frame" min="0" value="0" step="1"><output id="clock"></output></footer>
+<small>时间相对观测截止点。距离为可见区域三维中心间距 ÷ 窗口内有效中心到首帧相机距离的中位数，无量纲。缺少有效三维中心时不显示距离。目标按联合目标与动词得分选取，列表百分比为目标边缘概率。</small>
+<script>
+const data=__SCENE__;
+const el=id=>document.getElementById(id), frames=data.frames, canvas=el('view'),ctx=canvas.getContext('2d'), slider=el('frame'),slot=el('slot');
+el('actions').textContent=data.actions.slice(0,3).join('　 /　 ');
+el('sample').textContent=data.sample;
+const label=k=>k===0?'左手':k===1?'右手':'Q'+k;
+el('target').textContent=data.target===null?'预测目标未定位':'预测目标 '+label(data.target);
+const keys=new Set();
+let coords=[[],[],[]];
+for(const f of frames){
+ for(const k of Object.keys(f.nodes)) if(+k>=2)keys.add(+k);
+ f.cloud=new Float32Array(Uint8Array.from(atob(f.points),c=>c.charCodeAt(0)).buffer);
+ for(let i=0;i<f.cloud.length;i+=30)coords.forEach((a,j)=>a.push(f.cloud[i+j]));
+}
+if(data.target!==null)keys.add(data.target);
+for(const k of [...keys].sort((a,b)=>data.targets[b]-data.targets[a]))slot.add(new Option(label(k)+' · '+(100*data.targets[k]).toFixed(1)+'%',k));
+if(data.target!==null)slot.value=data.target;
+if(!keys.size)slot.add(new Option('无可用物体',-1));
+coords.forEach(a=>a.sort((a,b)=>a-b));
+const quant=(a,t)=>a[Math.floor(a.length*t)]??0, center=coords.map(a=>quant(a,.5));
+const extent=Math.max(1e-6,...coords.map(a=>quant(a,.97)-quant(a,.03)));
+let yaw=0, pitch=0,zoom=1,drag=null,timer;
+slider.max=frames.length-1;slider.value=slider.max;
+function render(){
+ const i=+slider.value,f=frames[i],selected=+slot.value;
+ const w=canvas.width=canvas.clientWidth*devicePixelRatio,h=canvas.height=canvas.clientHeight*devicePixelRatio;
+ ctx.scale(devicePixelRatio,devicePixelRatio);
+ const W=w/devicePixelRatio,H=h/devicePixelRatio,S=Math.min(W,H)*zoom*.86/extent;
+ const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),d=Math.sin(pitch);
+ function project(p){const x=p[0]-center[0],y=p[1]-center[1],z=p[2]-center[2],v=z*a-x*b;return [W/2+S*(x*a+z*b),H/2+S*(y*c-v*d),v*c+y*d]}
+ const pts=[];
+ for(let j=0;j<f.cloud.length;j+=6){const p=project(f.cloud.subarray(j,j+3));if(p[0]>=0&&p[0]<W&&p[1]>=0&&p[1]<H)pts.push([...p,j])}
+ pts.sort((p,q)=>q[2]-p[2]);ctx.globalAlpha=.73;
+ for(const [x,y,,j] of pts){ctx.fillStyle='rgb('+f.cloud.subarray(j+3,j+6).join(',')+')';ctx.fillRect(x,y,3,3)}
+ ctx.globalAlpha=1;
+ function line(p,q,color,dashed=false){
+ if(!p||!q)return;
+ const [x,y]=project(p),[u,v]=project(q);ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(u,v);ctx.lineWidth=2;ctx.strokeStyle=color;ctx.setLineDash(dashed?[5,5]:[]);ctx.stroke();ctx.setLineDash([])}
+ const color=k=>k===0?'#41a9ff':k===1?'#f56775':k===data.target?'#ffc23d':'#50d4a4';
+ el('hands').replaceChildren();
+ for(const k of [0,1]){
+ const p=f.nodes[k],q=f.nodes[selected],t=f.contact[k];
+ const dist=p&&q?Math.hypot(...p.map((x,j)=>x-q[j])).toFixed(3):'—';
+ const state=t===null?'不可见':t===data.slots?'无接触':t===data.slots+1?'接触未定位':'接触 '+label(t);
+ const txt=document.createElement('div');txt.style.color=color(k);txt.textContent=label(k)+' · '+state+'　相对距离 '+dist;el('hands').append(txt);
+ if(t!==null)line(p,f.nodes[t],color(k));if(t!==selected)line(p,q,color(k),true)}
+ for(const k of [0,1,selected])for(let j=1;j<=i;j++)line(frames[j-1].nodes[k],frames[j].nodes[k],color(k)+'99',true);
+ ctx.font='bold 13px system-ui';
+ for(const [key,p] of Object.entries(f.nodes)){const k=+key,[x,y]=project(p),hot=k<2||k===selected||k===data.target||f.contact.includes(k);
+ ctx.fillStyle=color(k);ctx.beginPath();ctx.arc(x,y,hot?5:2,0,Math.PI*2);ctx.fill();
+ if(hot){ctx.lineWidth=3;ctx.strokeStyle='#08111e';ctx.strokeText(label(k),x+8,y-6);ctx.fillText(label(k),x+8,y-6)}}
+}
+function update(){const i=+slider.value,f=frames[i];el('rgb').src=f.rgb;el('overlay').src=f.overlay;el('clock').textContent=(i+1)+' / '+frames.length+'　'+f.time.toFixed(2)+' s';render()}
+canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{if(!drag)return;yaw+=(e.clientX-drag[0])*.008;pitch-=(e.clientY-drag[1])*.008;drag=[e.clientX,e.clientY];render()};
+canvas.onlostpointercapture=()=>drag=null;
+canvas.onwheel=e=>{e.preventDefault();zoom=Math.min(10,Math.max(.12,zoom*Math.exp(-e.deltaY*.001)));render()};
+el('reset').onclick=()=>{yaw=pitch=0;zoom=1;render()};
+el('play').onclick=()=>{if(timer){clearInterval(timer);timer=null;el('play').textContent='播放'}else{el('play').textContent='暂停';timer=setInterval(()=>{slider.value=(+slider.value+1)%frames.length;update()},Math.max(100,1000*((frames[1]?.time-frames[0].time)||.5)))}};
+onresize=render;slider.oninput=update;slot.onchange=render;update();
+</script></html>

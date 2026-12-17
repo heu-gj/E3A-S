@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - epic_entityseg_detail
+  - _self_
+
+model:
+  compact_relations: true
+output_dir: outputs/epic_entityseg_compact

@@ -38,3 +38,33 @@ rows differing in one column to isolate the cost of a design choice.
 - The default repeats are 3 warmups, 20 inference measurements and 3 measured
   training steps. For more stable tails try --runs 100 --train-runs 10.
   These are timing measurements on one sample, not validation scores.
+
+## Compact relation ablation and 3D inspection
+
+The Slim column isolates the optional compact relation head. Keep the same
+weights for VGGT-Ω, training schedule, split and seed. Use separate output
+directories and start each run from the same backbone, since the two relation
+heads have different parameter shapes. Existing checkpoints default to the
+original head when the compact flag is absent.
+
+```bash
+E3A_EXPERIMENT=epic_entityseg_detail bash tools/train_epic_visor.sh
+E3A_EXPERIMENT=epic_entityseg_compact bash tools/train_epic_visor.sh
+python tools/compare_relations.py
+python tools/view_interactions.py --checkpoint outputs/epic_entityseg_detail/last.pt --index 0
+```
+
+The comparison uses the latest shared epoch in metrics.json by default.
+It checks update and target counts, not the identity of each sample. Missing
+or lower scores return a nonzero status. Compare speed separately and repeat
+across seeds before selecting a model.
+
+The viewer writes outputs/interaction.html for one EPIC validation window.
+Open a local copy in a browser. It embeds RGB images and predictions, so keep
+it private. Use --index for another window or --stride to change point density.
+The point cloud is subsampled. Measurements use the full predicted mask support.
+All positions are relative to the first camera, divided by the median valid
+entity radius over the window. Displayed distances precede tanh. They represent
+separations of visible-region centers, not metric surface gaps. Contact is a
+separate model prediction. Slot traces can switch identity. The forecast shown
+throughout playback belongs to the end of the observation window.

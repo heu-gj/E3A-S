@@ -112,6 +112,7 @@ class ModelConfig:
     forecast_pair_motion: bool = False
     backbone_embed_dim: int = 1024
     refine_masks: bool = False
+    compact_relations: bool = False
 
 
 @dataclass

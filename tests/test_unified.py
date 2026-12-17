@@ -547,7 +547,7 @@ def test_benchmark_cli(unified_clip, monkeypatch, tmp_path):
 
     monkeypatch.syspath_prepend(str(ROOT / "third_party/vggt-omega"))
     module = runpy.run_path(str(ROOT / "tools/benchmark_e3a.py"))
-    assert len(set(module["cases"](True))) == 7
+    assert len(set(module["cases"](True))) == 8
     cfg = load_config(
         ROOT / "configs",
         overrides=["experiment=epic_entityseg_detail", "model.backbone_embed_dim=64"],
@@ -556,7 +556,7 @@ def test_benchmark_cli(unified_clip, monkeypatch, tmp_path):
     case = module["Case"](8, 64, 64, 8)
     monkeypatch.setitem(main.__globals__, "load_config", lambda *a, **kw: cfg)
     monkeypatch.setitem(
-        main.__globals__, "cases", lambda sweep: [case, replace(case, detail=False)]
+        main.__globals__, "cases", lambda sweep: [case, replace(case, detail=False, compact=True)]
     )
     path = tmp_path / "test.json"
     monkeypatch.setattr(
@@ -585,3 +585,87 @@ def test_benchmark_cli(unified_clip, monkeypatch, tmp_path):
     assert result["training"]["median_ms"] > 0
     assert result["exclusive_stage_ms"]["mask_detail"] > 0
     assert "mask_detail" not in baseline["exclusive_stage_ms"]
+
+
+def test_compact_and_window_scale():
+    from e3a.geometry.motion import pair_features
+    from e3a.models.heads.relation import CompactRelationHead, EntityRelationHead
+
+    cfg = load_config(ROOT / "configs", overrides=["experiment=epic_entityseg_compact"])
+    assert cfg.model.compact_relations and cfg.model.refine_masks
+    assert cfg.model.num_entity_queries == 66
+    compact = CompactRelationHead(256, predict_contact=True, pair_bias=True)
+    baseline = EntityRelationHead(256, predict_contact=True, pair_bias=True)
+    assert sum(p.numel() for p in compact.parameters()) < sum(
+        p.numel() for p in baseline.parameters()
+    )
+    centers = torch.randn(1, 4, 6, 3)
+    valid = torch.ones(1, 4, 6, dtype=torch.bool)
+    valid[:, 1, 3] = False
+    time = torch.arange(4)[None]
+    motion = pair_features(centers, valid, time)
+    torch.testing.assert_close(motion, pair_features(centers * 12, valid, time))
+    features, contact = compact(
+        torch.randn(1, 4, 6, 256), torch.rand(1, 4, 6, 4), torch.zeros(1, 4, 6), motion=motion
+    )
+    assert contact.shape == (1, 4, 6, 8) and contact.diagonal(dim1=-2, dim2=-1).isneginf().all()
+    (features.square().mean() + contact.softmax(-1)[..., 0].mean()).backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in compact.parameters())
+
+
+def test_view_interactions(unified_clip, monkeypatch, tmp_path):
+    import runpy
+
+    monkeypatch.syspath_prepend(str(ROOT / "third_party/vggt-omega"))
+    (tmp_path / "EPIC_100_validation.csv").write_text((tmp_path / "EPIC_100_train.csv").read_text())
+    cfg = unified_clip.model
+    cfg.backbone_embed_dim = 64
+    cfg.compact_relations = True
+    cfg.refine_masks = True
+    cfg.action_labels = ["2"]
+    cfg.noun_labels = ["5"]
+    cfg.geometry.visibility_threshold = 0
+    model = E3A(cfg)
+    ckpt = tmp_path / "view.pt"
+    torch.save(
+        {
+            "model": model.state_dict(),
+            "model_config": model_metadata(cfg),
+            "training_contract": {"source_data": {"epic": {"image_size": [64, 64]}}},
+        },
+        ckpt,
+    )
+    html = tmp_path / "view.html"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "view_interactions.py",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(ckpt),
+            "--output",
+            str(html),
+        ],
+    )
+    runpy.run_path(str(ROOT / "tools/view_interactions.py"), run_name="__main__")
+    page = html.read_text()
+    assert "__SCENE__" not in page and page.count("data:image/jpeg;base64,") == 16
+    scene = json.loads(page.split("const data=")[1].split(";\n")[0])
+    assert scene["slots"] == 34 and len(scene["frames"]) == 8
+    assert scene["frames"][0]["points"]
+
+
+def test_relation_comparison():
+    import runpy
+
+    tool = runpy.run_path(str(ROOT / "tools/compare_relations.py"))
+    validations = {s: dict.fromkeys(keys, 0.5) for s, keys in tool["METRICS"].items()}
+    run = [{"epoch": 1, "optimizer_steps": 20, "validations": validations}]
+    other = json.loads(json.dumps(run))
+    assert tool["compare"](run, other)
+    other[0]["validations"]["epic"]["contact_recall"] = 0.4
+    assert not tool["compare"](run, other)
+    other[0]["optimizer_steps"] = 1
+    with pytest.raises(ValueError, match="optimizer"):
+        tool["compare"](run, other)
