@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import warnings
 from contextlib import closing
 from pathlib import Path
 
@@ -13,7 +14,8 @@ import torch
 from torch.utils.data import Dataset
 
 GROUPS = ("entity_01_11580", "entity_02_11598", "entity_03_10049")
-INDEX = "entityseg-v1.sqlite"
+INDEX = "entityseg-v2.sqlite"
+MAX_PIXELS = 80_000_000
 REPORT = "entityseg-size-report.jsonl"
 
 
@@ -37,27 +39,48 @@ def _layout(size, expected, orientation):
     return "skip"
 
 
+def _header(path, expected):
+    """Bound both the mask allocation and actual RGB decode before loading pixels."""
+    from PIL import Image
+
+    w, h = expected
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid annotation dimensions for {path}: {expected}")
+    if w * h > MAX_PIXELS:
+        return None, None, "annotation_pixel_limit"
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(path) as image:
+                if image.width * image.height > MAX_PIXELS:
+                    return image.size, None, "rgb_pixel_limit"
+                orientation = image.getexif().get(274, 1) if image.size != expected else 1
+                return image.size, orientation, None
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+        return None, None, "pillow_pixel_limit"
+
+
 def _read_rgb(path, expected):
     from PIL import Image, ImageOps
 
-    rgb = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
-    if rgb is None:
-        raise OSError(f"Missing or invalid RGB: {path}")
-    if rgb.shape[:2] == expected[::-1]:
-        return cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
-    with Image.open(path) as image:
-        if _layout(image.size, expected, image.getexif().get(274, 1)) == "exif":
+    size, orientation, reason = _header(path, expected)
+    if reason:
+        raise ValueError(f"{reason}: {path}. Rebuild the EntitySeg index.")
+    action = _layout(size, expected, orientation)
+    if action == "exif":
+        with Image.open(path) as image:
             corrected = ImageOps.exif_transpose(image)
             if corrected.size == expected:
                 return np.asarray(corrected.convert("RGB"))
-        raise ValueError(
-            f"Image changed after indexing: {path}, RGB={image.size}, expected={expected}"
-        )
+    if action == "raw":
+        rgb = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+        if rgb is not None and rgb.shape[:2] == expected[::-1]:
+            return cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+    raise ValueError(f"Invalid or changed image: {path}, RGB={size}, expected={expected}")
 
 
 def build_index(root, *, strict=False):
     import ijson
-    from PIL import Image
 
     root = Path(root).expanduser().resolve()
     stamp = signature(root)
@@ -75,7 +98,7 @@ def build_index(root, *, strict=False):
             for split, group, file in sources(root):
                 print("Indexing", file.name, flush=True)
                 lookup = {}
-                skipped = corrected = 0
+                skipped = corrected = oversized = 0
                 with file.open("rb") as f:
                     for img in ijson.items(f, "images.item"):
                         name = Path(img["file_name"])
@@ -90,34 +113,39 @@ def build_index(root, *, strict=False):
                         if img["id"] in lookup:
                             raise ValueError(f"Duplicate image ID within {file}")
                         h, w = img["height"], img["width"]
-                        with Image.open(root / "images" / name) as image:
-                            if image.size != (w, h):
-                                orientation = image.getexif().get(274, 1)
-                                action = _layout(image.size, (w, h), orientation)
+                        size, orientation, reason = _header(root / "images" / name, (w, h))
+                        if size != (w, h) or reason:
+                            if reason:
+                                action = "skip"
+                                oversized += 1
+                            else:
+                                action = _layout(size, (w, h), orientation)
                                 reason = "unconfirmed"
-                                if abs(image.width * h - image.height * w) <= max(w, h):
+                                if abs(size[0] * h - size[1] * w) <= max(w, h):
                                     reason = "similar_aspect"
-                                elif image.size == (h, w):
+                                elif size == (h, w):
                                     reason = "swapped_axes"
-                                record = {
-                                    "split": split,
-                                    "file": str(name),
-                                    "rgb_wh": image.size,
-                                    "annotation_wh": (w, h),
-                                    "exif": orientation,
-                                    "action": action,
-                                    "reason": reason,
-                                }
-                                issues.append(record)
-                                if len(issues) <= 5:
-                                    print(record, flush=True)
-                                if action == "skip":
-                                    if strict:
-                                        raise ValueError(f"Unresolved RGB size mismatch: {record}")
-                                    skipped += 1
-                                    lookup[img["id"]] = None
-                                    continue
-                                corrected += 1
+                            record = {
+                                "split": split,
+                                "file": str(name),
+                                "rgb_wh": size,
+                                "annotation_wh": (w, h),
+                                "exif": orientation,
+                                "action": action,
+                                "reason": reason,
+                            }
+                            issues.append(record)
+                            if len(issues) <= 5:
+                                print(record, flush=True)
+                            if action == "skip":
+                                if strict:
+                                    raise ValueError(
+                                        f"Unresolved RGB size mismatch or pixel limit: {record}"
+                                    )
+                                skipped += 1
+                                lookup[img["id"]] = None
+                                continue
+                            corrected += 1
                         key = db.execute(
                             "INSERT INTO images(split,name,h,w) VALUES(?,?,?,?)",
                             (split, str(name), h, w),
@@ -147,7 +175,7 @@ def build_index(root, *, strict=False):
                         count += 1
                         ignored += skip
                 print(
-                    f"{len(lookup) - skipped}/{len(lookup)} images, EXIF corrected={corrected}, skipped={skipped}, {count} retained masks, {ignored} ignored",
+                    f"{len(lookup) - skipped}/{len(lookup)} images, EXIF corrected={corrected}, skipped={skipped} (oversized={oversized}), {count} retained masks, {ignored} ignored",
                     flush=True,
                 )
                 if not lookup or count == ignored:
