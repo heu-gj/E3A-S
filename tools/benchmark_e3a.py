@@ -8,8 +8,10 @@ import math
 import statistics
 import time
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -17,7 +19,9 @@ from e3a.config import load_config
 from e3a.data.collate import collate_windows
 from e3a.data.loader import build_dataset
 from e3a.experiments import anticipation_targets, data_sources, resolve_model_config
+from e3a.geometry import entity_state as geometry
 from e3a.models import E3A
+from e3a.models import e3a as network
 from e3a.models.episode import forward_window
 from e3a.training.backbone import configure_backbone
 from e3a.training.loop import train_epoch
@@ -97,6 +101,64 @@ def measure(fn, cuda, warmup, repeats):
     return result
 
 
+def _old_depth_median(depth):
+    return depth.detach().float().flatten(1).median(dim=1).values
+
+
+def _old_measure(predictions, config):
+    # Reference from acb251e. Keep the old intermediate lifetimes for peak memory.
+    points, valid = geometry._point_map(predictions)
+    probs = predictions["mask_logits"].float().sigmoid()
+    support = probs >= config.mask_threshold
+    weights = probs.masked_fill(~support, 0)
+    centers, visible, variance = geometry.pool_centers(points, valid, weights)
+    visible &= predictions["visibility_logits"].sigmoid() >= config.visibility_threshold
+    predictions.update(
+        entity_centers_3d=centers.masked_fill(~visible[..., None], 0),
+        entity_center_valid=visible,
+        entity_center_variance=variance.masked_fill(~visible[..., None], 0),
+        entity_center_mask_area=(support & valid.unsqueeze(2)).sum(dim=(-1, -2)),
+    )
+
+
+@contextmanager
+def reference_geometry():
+    # Single-process benchmark only. No model parameters or checkpoint changes.
+    with (
+        patch.object(network, "measure_entities", _old_measure),
+        patch.object(geometry, "_depth_median", _old_depth_median),
+    ):
+        yield
+
+
+def snapshot(forward):
+    out, _ = forward()
+    keys = (
+        "entity_centers_3d",
+        "entity_center_variance",
+        "entity_center_valid",
+        "entity_center_mask_area",
+        "contact_logits",
+        "future_target_logits",
+        "future_verb_logits",
+        "future_noun_logits",
+    )
+    values = {key: out[key].cpu() for key in keys}
+    values["depth_median"] = geometry._depth_median(out["depth"]).cpu()
+    return values
+
+
+def _timed(fn, key, mark):
+    def timed(*args, **kwargs):
+        mark(key)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            mark(None)
+
+    return timed
+
+
 def stages(model, forward, cuda, repeats):
     # Exclusive intervals: interactions and coarse geometry are nested inside VGGT.
     modules = {
@@ -110,6 +172,15 @@ def stages(model, forward, cuda, repeats):
         **{f"interaction_{k}": v for k, v in model.entity_interactions.items()},
     }
     marks = []
+    functions = [
+        (network, "measure_entities", "measurement_other"),
+        (geometry, "_point_map", "point_map"),
+        (geometry, "_mask_weights", "mask_weights_area"),
+        (geometry, "_moments", "center_moments"),
+        (network, "entity_geometry_features", "geometry_features"),
+        (geometry, "_depth_median", "depth_median"),
+        (network, "pair_features", "pair_motion"),
+    ]
     handles = []
 
     def mark(key):
@@ -121,7 +192,12 @@ def stages(model, forward, cuda, repeats):
         marks.append((key, stamp))
 
     samples = defaultdict(list)
+    patches = ExitStack()
     try:
+        for owner, name, key in functions:
+            patches.enter_context(
+                patch.object(owner, name, _timed(getattr(owner, name), key, mark))
+            )
         for key, module in modules.items():
             if module is None:
                 continue
@@ -145,9 +221,27 @@ def stages(model, forward, cuda, repeats):
             for key, elapsed in totals.items():
                 samples[key].append(elapsed)
     finally:
+        patches.close()
         for handle in handles:
             handle.remove()
     return {key: statistics.mean(values) for key, values in samples.items()}
+
+
+def original_other_ms(timings):
+    # Sum exclusive slices to compare with the original, unsplit "other" timer.
+    return sum(
+        timings.get(key, 0.0)
+        for key in (
+            "other",
+            "measurement_other",
+            "point_map",
+            "mask_weights_area",
+            "center_moments",
+            "geometry_features",
+            "depth_median",
+            "pair_motion",
+        )
+    )
 
 
 def prepare(cfg, frames):
@@ -195,7 +289,7 @@ def benchmark(case, cfg, prepared, uid, args, row):
     )
 
     def forward():
-        forward_window(model, batch, device)
+        return forward_window(model, batch, device)
 
     def standalone():
         model.backbone(batch["rgb"])
@@ -210,6 +304,43 @@ def benchmark(case, cfg, prepared, uid, args, row):
         result["windows_per_s"] = 1000 / result["mean_ms"]
         result["frames_per_s"] = case.frames * result["windows_per_s"]
         row["exclusive_stage_ms"] = stages(model, forward, cuda, min(5, args.runs))
+        row["original_other_ms"] = original_other_ms(row["exclusive_stage_ms"])
+        if args.compare_geometry:
+            current = snapshot(forward)
+            if cuda:
+                torch.cuda.empty_cache()
+            with reference_geometry():
+                old = measure(forward, cuda, args.warmup, args.runs)
+                old_stages = stages(model, forward, cuda, min(5, args.runs))
+                reference = snapshot(forward)
+            for name, value in current.items():
+                torch.testing.assert_close(
+                    value,
+                    reference[name],
+                    rtol=0 if name == "depth_median" else 1e-5,
+                    atol=0 if name == "depth_median" else 1e-6,
+                    equal_nan=name == "depth_median",
+                    msg=lambda msg, n=name: f"{n}: {msg}",
+                )
+            row["reference_inference"] = old
+            row["reference_stage_ms"] = old_stages
+            row["reference_original_other_ms"] = original_other_ms(old_stages)
+            print(
+                f"Original other group (ms) {row['reference_original_other_ms']:.2f} -> {row['original_other_ms']:.2f}"
+            )
+            row["checked_outputs"] = list(current)
+            row["geometry_saved_ms"] = old["median_ms"] - result["median_ms"]
+            print(
+                "Geometry check passed, reference stages (ms)",
+                {k: round(v, 2) for k, v in old_stages.items()},
+            )
+            print(
+                f"Median E3A (ms) {old['median_ms']:.2f} -> {result['median_ms']:.2f}, saved {row['geometry_saved_ms']:.2f}"
+            )
+            if cuda:
+                print(
+                    f"Peak allocated (MiB) {old['peak_allocated_mib']:.1f} -> {result['peak_allocated_mib']:.1f}"
+                )
         if not args.no_flops:
             try:
                 from torch.utils.flop_counter import FlopCounterMode
@@ -297,6 +428,11 @@ def main():
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--train-runs", type=int, default=3)
+    parser.add_argument(
+        "--compare-geometry",
+        action="store_true",
+        help="Replay pre-optimization geometry and check outputs before training",
+    )
     parser.add_argument("--no-flops", action="store_true")
     parser.add_argument("--inference-only", action="store_true")
     parser.add_argument(

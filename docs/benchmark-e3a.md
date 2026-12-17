@@ -68,3 +68,26 @@ entity radius over the window. Displayed distances precede tanh. They represent
 separations of visible-region centers, not metric surface gaps. Contact is a
 separate model prediction. Slot traces can switch identity. The forecast shown
 throughout playback belongs to the end of the observation window.
+
+## Full-resolution geometry comparison
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -u tools/benchmark_e3a.py --compare-geometry --inference-only --no-flops --output outputs/geometry_ab.json
+```
+
+Add --random-init to match an untrained timing run. The two passes share a
+single model, weights and input. The benchmark measures the optimized forward
+first, then temporarily restores the old depth reduction and mask pooling for
+a second inference timing. It checks the raw depth median exactly, discrete
+outputs exactly, and floating-point geometry and prediction logits at rtol
+1e-5 and atol 1e-6. No training update occurs between the passes. If training
+is enabled the training timings are for the optimized implementation only.
+
+Compare reference_inference to inference, and reference_original_other_ms to
+original_other_ms. The latter two sum the newly separated exclusive intervals
+including residual other. Comparing the new residual alone to old logs would
+overstate the gain. The legacy mask filtering and area time is included in
+measurement_other. The optimized path reports mask_weights_area separately.
+Depth median is still computed across every pixel. No geometry grid, mask
+resolution or query count changes. Latency depends on the device and Torch
+version. This check does not replace validation across the dataset.

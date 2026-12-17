@@ -9,6 +9,11 @@ from .camera import first_camera_frame, resize_intrinsics, to_world, unproject, 
 
 def pool_centers(points: Tensor, valid: Tensor, weights: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     weights = weights.float().flatten(-2) * valid.flatten(-2).unsqueeze(2)
+    return _moments(points, valid, weights)
+
+
+def _moments(points: Tensor, valid: Tensor, weights: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Reduce flattened weights with invalid pixel weights already zeroed."""
     points = points.float().masked_fill(~valid[..., None], 0).flatten(2, 3)
     mass = weights.sum(dim=-1)
     centers = (weights @ points) / mass.clamp_min(1e-6).unsqueeze(-1)
@@ -18,23 +23,41 @@ def pool_centers(points: Tensor, valid: Tensor, weights: Tensor) -> tuple[Tensor
     return centers, (mass > 0) & centers.isfinite().all(dim=-1), variance
 
 
-def measure_entities(predictions: dict[str, Tensor], config: GeometryConfig) -> None:
+def _point_map(predictions: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
     depth = predictions["depth"].squeeze(-1)
     intrinsics = predictions["intrinsics"]
     extrinsics = first_camera_frame(predictions["camera_from_world"])
     valid = depth.isfinite() & (depth > 0) & valid_camera(intrinsics, extrinsics)[..., None, None]
     points = to_world(unproject(depth.masked_fill(~valid, 0), intrinsics), extrinsics)
     valid = valid & points.isfinite().all(dim=-1)
-    probs = predictions["mask_logits"].float().sigmoid()
-    support = probs >= config.mask_threshold
-    weights = probs.masked_fill(~support, 0)
-    centers, visible, variance = pool_centers(points, valid, weights)
+    return points, valid
+
+
+def _mask_weights(logits: Tensor, valid: Tensor, threshold: float) -> tuple[Tensor, Tensor]:
+    probs = logits.float().sigmoid()
+    support = probs >= threshold
+    support.logical_and_(valid.unsqueeze(2))
+    # Avoid materializing an int64 image for each mask. Preserve the public count dtype.
+    dtype = torch.int32 if support.shape[-1] * support.shape[-2] <= 2**31 - 1 else torch.int64
+    area = support.sum(dim=(-2, -1), dtype=dtype).long()
+    # Sigmoid backward needs its output, so only reuse this scratch buffer without gradients.
+    if probs.requires_grad:
+        weights = probs.masked_fill(~support, 0)
+    else:
+        weights = probs.masked_fill_(support.logical_not_(), 0)
+    return weights.flatten(-2), area
+
+
+def measure_entities(predictions: dict[str, Tensor], config: GeometryConfig) -> None:
+    points, valid = _point_map(predictions)
+    weights, area = _mask_weights(predictions["mask_logits"], valid, config.mask_threshold)
+    centers, visible, variance = _moments(points, valid, weights)
     visible &= predictions["visibility_logits"].sigmoid() >= config.visibility_threshold
     predictions.update(
         entity_centers_3d=centers.masked_fill(~visible[..., None], 0),
         entity_center_valid=visible,
         entity_center_variance=variance.masked_fill(~visible[..., None], 0),
-        entity_center_mask_area=(support & valid.unsqueeze(2)).sum(dim=(-1, -2)),
+        entity_center_mask_area=area,
     )
 
 
@@ -69,12 +92,32 @@ def background_patches(
     return occupied.squeeze(1).unflatten(0, masks.shape[:2]) < threshold
 
 
+def _sorted_median(rows: Tensor) -> Tensor:
+    # Same lower order statistic as median(dim=1), including NaN propagation.
+    # Clone the selected column so we do not retain the full sorted depth map.
+    values = rows.sort(dim=1).values
+    return (
+        values[:, (rows.shape[1] - 1) // 2]
+        .clone()
+        .masked_fill_(rows.isnan().any(dim=1), float("nan"))
+    )
+
+
+def _depth_median(depth: Tensor) -> Tensor:
+    rows = depth.detach().float().flatten(1)
+    # EPIC has very few rows, each with millions of pixels. Parallelize within
+    # each row on GPU instead of using an indexed median reduction on a long row.
+    if rows.is_cuda and rows.shape[1] >= 65536:
+        return _sorted_median(rows)
+    return rows.median(dim=1).values
+
+
 def entity_geometry_features(
     predictions: dict[str, Tensor], reference_depth: Tensor | None
 ) -> Tensor:
     centers = predictions["entity_centers_3d"]
     center_valid = predictions["entity_center_valid"].unsqueeze(-1)
-    depth_scale = predictions["depth"].detach().float().flatten(1).median(dim=1).values
+    depth_scale = _depth_median(predictions["depth"])
     depth_scale = depth_scale.nan_to_num(nan=1.0, posinf=1.0, neginf=1.0).clamp_min(1e-6)
     local = (centers / depth_scale[:, None, None, None]).tanh()
     velocity = predictions.get("entity_velocity_3d", torch.zeros_like(centers[:, 0]))

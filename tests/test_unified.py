@@ -563,6 +563,7 @@ def test_benchmark_cli(unified_clip, monkeypatch, tmp_path):
         "sys.argv",
         [
             "benchmark_e3a.py",
+            "--compare-geometry",
             "--random-init",
             "--device",
             "cpu",
@@ -579,6 +580,9 @@ def test_benchmark_cli(unified_clip, monkeypatch, tmp_path):
     main()
     result, baseline = json.loads(path.read_text())["results"]
     assert result["estimated_forward_gflops"] > 0
+    assert result["reference_stage_ms"]["depth_median"] > 0
+    assert result["exclusive_stage_ms"]["mask_weights_area"] > 0
+    assert "future_target_logits" in result["checked_outputs"]
     assert result["parameters"]["all"]["total"] > baseline["parameters"]["all"]["total"]
     assert result["training_counts"]["mask_dice"] > 0
     assert result["inference"]["median_ms"] > 0
