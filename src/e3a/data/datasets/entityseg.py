@@ -1,0 +1,162 @@
+"""Original-resolution Adobe EntitySeg. Stream the shards once, read one image per sample."""
+
+import os
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+GROUPS = ("entity_01_11580", "entity_02_11598", "entity_03_10049")
+INDEX = "entityseg-v1.sqlite"
+
+
+def sources(root):
+    folder = root / "annotations/entity_segmentation"
+    for i, group in enumerate(GROUPS, 1):
+        yield "train", group, folder / f"entityseg_train_{i:02d}.json"
+    yield "val", None, folder / "entityseg_val.json"
+
+
+def signature(root):
+    return str([(p.stat().st_size, p.stat().st_mtime_ns) for _, _, p in sources(root)])
+
+
+def build_index(root):
+    import ijson
+    from PIL import Image
+
+    root = Path(root).expanduser().resolve()
+    stamp = signature(root)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        path = Path(tmp) / INDEX
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+            CREATE TABLE metadata(stamp TEXT);
+            CREATE TABLE images(key INTEGER PRIMARY KEY, split TEXT, name TEXT UNIQUE, h INTEGER,w INTEGER);
+            CREATE TABLE masks(img INTEGER, counts BLOB, ignored INTEGER);
+            CREATE INDEX by_image ON masks(img);
+            """)
+            db.execute("INSERT INTO metadata VALUES(?)", (stamp,))
+            for split, group, file in sources(root):
+                print("Indexing", file.name, flush=True)
+                lookup = {}
+                with file.open("rb") as f:
+                    for img in ijson.items(f, "images.item"):
+                        name = Path(img["file_name"])
+                        if len(name.parts) == 1 and group:
+                            name = Path(group) / name
+                        if (
+                            len(name.parts) != 2
+                            or name.parts[0] not in GROUPS
+                            or (group and name.parts[0] != group)
+                        ):
+                            raise ValueError(f"Unexpected image path: {name}")
+                        if img["id"] in lookup:
+                            raise ValueError(f"Duplicate image ID within {file}")
+                        h, w = img["height"], img["width"]
+                        with Image.open(root / "images" / name) as image:
+                            if image.size != (w, h):
+                                raise ValueError(f"RGB size mismatch: {name}")
+                        key = db.execute(
+                            "INSERT INTO images(split,name,h,w) VALUES(?,?,?,?)",
+                            (split, str(name), h, w),
+                        ).lastrowid
+                        lookup[img["id"]] = (key, h, w)
+                count = ignored = 0
+                with file.open("rb") as f:
+                    for ann in ijson.items(f, "annotations.item"):
+                        key, h, w = lookup[ann["image_id"]]
+                        rle = ann["segmentation"]
+                        if (
+                            rle["size"] != [h, w]
+                            or not isinstance(rle["counts"], str)
+                            or not rle["counts"]
+                        ):
+                            raise ValueError(
+                                f"Expected compressed COCO RLE: {file.name} {ann['id']}"
+                            )
+                        skip = bool(int(ann.get("remove", 0)) or int(ann.get("iscrowd", 0)))
+                        db.execute(
+                            "INSERT INTO masks VALUES(?,?,?)",
+                            (key, rle["counts"].encode("ascii"), skip),
+                        )
+                        count += 1
+                        ignored += skip
+                if not lookup or count == ignored:
+                    raise ValueError(f"No usable samples: {file}")
+                db.commit()
+                print(f"{len(lookup)} images, {count} masks, {ignored} ignored", flush=True)
+            if signature(root) != stamp:
+                raise ValueError("Annotations changed during indexing")
+        path.replace(root / INDEX)
+
+
+class EntitySegDataset(Dataset):
+    def __init__(self, root, split, image_size):
+        if split not in {"train", "val"}:
+            raise ValueError("EntitySeg supports train and val.")
+        self.root = Path(root).expanduser().resolve()
+        path = self.root / INDEX
+        if not path.is_file():
+            raise FileNotFoundError(f"Run python tools/prepare_entityseg.py --root {self.root}")
+        self.uri = path.as_uri() + "?mode=ro"
+        self.size = image_size
+        self.db = None
+        self.pid = None
+        with closing(sqlite3.connect(self.uri, uri=True)) as db:
+            if db.execute("SELECT stamp FROM metadata").fetchone()[0] != signature(self.root):
+                raise ValueError("Stale EntitySeg index. Run tools/prepare_entityseg.py --rebuild")
+            self.rows = db.execute(
+                "SELECT key,name,h,w FROM images WHERE split=? ORDER BY key", (split,)
+            ).fetchall()
+
+    def __getstate__(self):
+        return {**self.__dict__, "db": None, "pid": None}
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        from pycocotools import mask as coco
+
+        if self.pid != os.getpid():
+            self.db = sqlite3.connect(self.uri, uri=True)
+            self.pid = os.getpid()
+        key, name, h, w = self.rows[index]
+        path = self.root / "images" / name
+        rgb = cv2.imread(str(path), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+        if rgb is None or rgb.shape[:2] != (h, w):
+            raise OSError(f"Missing or invalid RGB: {path}")
+        height, width = self.size or (h, w)
+        rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
+        rgb = torch.from_numpy(cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)
+        ids = np.zeros((height, width), dtype=np.int32)
+        rows = self.db.execute(
+            "SELECT counts,ignored FROM masks WHERE img=? ORDER BY rowid", (key,)
+        )
+        for i, (counts, ignored) in enumerate(rows, 1):
+            mask = coco.decode({"size": [h, w], "counts": counts})
+            inside = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST_EXACT) != 0
+            ids[inside] = np.where((ids[inside] == 0) & (not ignored), i, -1)
+        masks = torch.from_numpy(ids)[None]
+        return {
+            "sequence_id": name,
+            "rgb": rgb[None].float() / 255,
+            "frame_indices": torch.tensor([0]),
+            "frame_timestamps_sec": torch.zeros(1, dtype=torch.float64),
+            "cutoff_sec": torch.tensor(0.0, dtype=torch.float64),
+            "annotations": {
+                "instance_map": masks,
+                "pixel_valid": masks >= 0,
+                "mask_available": (masks > 0).flatten(1).any(1),
+                "object_slots_only": torch.tensor(True),
+                "frame_local_instances": torch.tensor(True),
+                "track_ids_verified": torch.tensor(False),
+                "action_segments": None,
+            },
+        }

@@ -7,6 +7,8 @@ torchvision==0.24.1+cu126
 
 # The bundled VGGT-Omega requires NumPy < 2.
 numpy==1.26.4
+ijson>=3.2,<4
+pycocotools>=2.0.7,<3
 opencv-python==4.11.0.86
 scipy==1.15.3
 Pillow>=10,<13

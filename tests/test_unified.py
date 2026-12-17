@@ -399,3 +399,80 @@ def test_target_recall_uses_marginals_and_excludes_weak_links():
     assert metrics["future_target_recall_at_1"] == 0
     assert metrics["future_target_recall_at_5"] == 1
     assert metrics["future_joint_accuracy"] == 1
+
+
+def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch):
+    from pycocotools import mask as coco
+
+    from e3a.data.datasets.entityseg import GROUPS, EntitySegDataset, build_index, sources
+    from e3a.runner import train
+
+    monkeypatch.setenv("ENTITYSEG_ROOT", str(tmp_path))
+    monkeypatch.syspath_prepend(str(ROOT / "third_party/vggt-omega"))
+    for split, group, file in sources(tmp_path):
+        file.parent.mkdir(exist_ok=True, parents=True)
+        name = "im.jpg" if group else GROUPS[0] + "/val.jpg"
+        rgb = tmp_path / "images" / (group or "") / name
+        rgb.parent.mkdir(exist_ok=True, parents=True)
+        assert cv2.imwrite(str(rgb), np.zeros((64, 64, 3), dtype=np.uint8))
+        anns = []
+        for i in range(3):
+            pixels = np.zeros((64, 64), dtype=np.uint8, order="F")
+            pixels[:24, i * 16 : i * 16 + 16] = 1
+            seg = coco.encode(pixels)
+            seg["counts"] = seg["counts"].decode()
+            anns.append(
+                {
+                    "image_id": 0,
+                    "id": i,
+                    "category_id": 0,
+                    "segmentation": seg,
+                    "remove": int(i == 1),
+                    "iscrowd": int(i == 2),
+                }
+            )
+        file.write_text(
+            json.dumps(
+                {
+                    "images": [{"id": 0, "file_name": name, "height": 64, "width": 64}],
+                    "annotations": anns,
+                }
+            )
+        )
+    build_index(tmp_path)
+    import runpy
+
+    monkeypatch.setattr("sys.argv", ["prepare_entityseg.py"])
+    runpy.run_path(str(ROOT / "tools/prepare_entityseg.py"), run_name="__main__")
+    assert (tmp_path / "preview_val.jpg").exists()
+    ds = EntitySegDataset(tmp_path, "train", (64, 64))
+    assert len({ds[i]["sequence_id"] for i in range(len(ds))}) == 3
+    ann = ds[0]["annotations"]
+    assert ann["instance_map"][0, 0, 0] == 1 and not ann["pixel_valid"][0, 0, 16:48].any()
+    assert "semantic_map" not in ann
+    (tmp_path / "EPIC_100_validation.csv").write_text((tmp_path / "EPIC_100_train.csv").read_text())
+    cfg = load_config(
+        ROOT / "configs",
+        overrides=[
+            "experiment=epic_entityseg",
+            "device=cpu",
+            "data.image_size=[64,64]",
+            "model.backbone_embed_dim=64",
+            "model.backbone_autocast=false",
+            "loader.num_workers=0",
+            "loader.pin_memory=false",
+            "training.max_batches_per_epoch=2",
+            "training.epochs=1",
+            f"output_dir={tmp_path}/out",
+        ],
+    )
+    cfg.data.epic_weak_grounding = False
+    cfg.sources["epic"].epic_weak_grounding = False
+    with pytest.warns(UserWarning, match="randomly initialized"):
+        result = train(cfg)
+    assert result.optimizer_steps == 2
+    counts = result.epochs[0].source_loss_counts
+    assert counts["entity"]["mask_dice"] == 1
+    assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
+    assert counts["epic"]["future_action"] == 1
+    assert result.validations["entity"].metrics["visible_targets"] == 1

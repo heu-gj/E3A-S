@@ -137,7 +137,9 @@ def resolve_model_config(
         raise ValueError("Segmentation labels require segmentation.enabled=true.")
     classes = config.model.entity_num_classes
     if any(source.data.visor_auto_categories for source in sources.values()):
-        if len(sources) != 1 or not epic:
+        if len(epic) != 1 or any(
+            s.data.source not in {"epic_visor", "entityseg"} for s in sources.values()
+        ):
             raise ValueError("Automatic VISOR categories require a single EPIC training source.")
         classes = max(classes, next(iter(epic.values())).category_count)
         if not 1 <= classes <= 4096:

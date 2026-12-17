@@ -246,6 +246,8 @@ def evaluate(
                     device,
                     frame_valid=new_frames[index] if new_frames is not None else None,
                 )
+                if "object_slots_only" in batch["annotations"] and "hand_visible" in outputs:
+                    detected[index, :, : outputs["hand_visible"].shape[-1]] = False
                 stats.update(
                     masks[index], boxes[index], detected[index], targets, config.iou_threshold
                 )

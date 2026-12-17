@@ -112,3 +112,23 @@ E3A_EXPERIMENT=epic_grounded bash tools/train_epic_visor.sh training.epochs=1
 - target_object_id、absent_hands 和 exhaustive_objects 可以分别省略。只把确认未出现的手列入 absent_hands。仅当所有可见物体都已标出时填写 exhaustive_objects=true。其他未匹配物体保持未知。若未匹配物体的二值掩码与已匹配物体真值的 IoU 至少为 0.8，会对重复查询施加可见性惩罚，权重为 0.1。该项可用 training.loss.duplicate=0 关闭。
 - 人工目标损失 future_target 权重为 1。训练沿用分割的逐帧指派。验证按目标所在帧的 IoU 匹配，排除手槽。future_target_recall_at_1 和 future_target_recall_at_5 使用目标边缘概率排名，场景选项占用名次。future_target_accuracy 仍按目标与动词的联合最大概率计算。没有人工目标时，定位指标为空，观察 future_target_count。模型选择沿用动作 Top-5 宏召回率。
 - 核对自检中的 weak_targets、verified_targets、links_outside_windows 和训练日志中的 loss_counts。自检统计候选窗口，实际损失还要求掩码缩放后存在可匹配像素。EPIC_TARGETS 可同时包含训练及验证记录，按各自 sample_id 读取。保留原始划分，避免同一视频出现在训练和验证中。
+
+## EPIC、VISOR 和 EntitySeg 联合实验
+
+使用原图版 EntitySeg 的三份训练 JSON 和一份验证 JSON。运行前保留原始标注和图片。首次建立共享 SQLite 索引需要额外几 GB 空间。每个进程按需读取一张图像的 RLE。修改标注后使用 `--rebuild` 重建索引。
+
+```bash
+python -m pip install "ijson>=3.2,<4" "pycocotools>=2.0.7,<3"
+export ENTITYSEG_ROOT=/data2/gaojia/datasets/EntitySeg
+python -u tools/prepare_entityseg.py
+```
+
+先检查数据目录的 preview_train.jpg 和 preview_val.jpg，左侧为 RGB，右侧为实例叠图。超过 32 和 64 个实例的统计基于缩放前的非忽略标注，缩放可能使小物体消失。训练时每张 EntitySeg 图片只构成一个时间步，忽略 crowd、remove 及重叠区域。物体匹配排除两个手槽，保留类别 0 的实体。EntitySeg 不参与 VISOR 类别分类、接触和未来动作损失。
+
+设置上文的 VGGT_OMEGA_CHECKPOINT 后启动双卡。默认每两步分别使用一批 EPIC 和一批 EntitySeg，沿用 EPIC 原有的 8 帧采样和稀疏 VISOR 监督。每轮步数取两套加载器长度之和，较短的数据源可循环。按 EPIC 动作指标选择模型。
+
+```bash
+E3A_EXPERIMENT=epic_entityseg bash tools/train_epic_visor.sh training.epochs=1
+```
+
+输出位于 outputs/epic_entityseg。比较基线时需同时报告每种来源的更新次数。EntitySeg 的 mask_recall 是按当前 IoU 阈值计算的召回率，不能直接作为官方 AP。

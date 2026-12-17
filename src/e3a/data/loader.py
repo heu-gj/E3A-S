@@ -14,7 +14,7 @@ from .windows import EpisodeBatchSampler, PairedWindows, RankBatches
 
 def uses_memory(config: RunConfig) -> bool:
     data = config.data
-    single_window = data.source in {"visor", "epic_visor", "egoexo_correspondence"}
+    single_window = data.source in {"visor", "epic_visor", "entityseg", "egoexo_correspondence"}
     if data.use_memory is True and (single_window or not config.model.memory.enabled):
         raise ValueError("This source or model cannot run persistent memory.")
     return config.model.memory.enabled and not single_window and data.use_memory is not False
@@ -51,6 +51,12 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
         raise ValueError("Registered depth requires HOI4D.")
     if data.source not in {"hoi4d", "epic_visor"} and data.target_annotations is not None:
         raise ValueError("Verified targets require HOI4D or EPIC VISOR.")
+    if data.source == "entityseg":
+        from .datasets.entityseg import EntitySegDataset
+
+        if sequence_ids or data.frames_per_window != 1 or data.paired_windows:
+            raise ValueError("EntitySeg uses the original splits and single images.")
+        return EntitySegDataset(data.root, split, data.image_size)
     if data.source in {"visor", "epic_visor"}:
         if data.paired_windows:
             raise ValueError("VISOR manual masks supply frame-level instances for E3A.")

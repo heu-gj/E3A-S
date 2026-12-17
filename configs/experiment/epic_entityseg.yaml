@@ -1,0 +1,18 @@
+# @package _global_
+defaults:
+  - epic_grounded
+  - _self_
+
+sources:
+  epic: ${data}
+  entity:
+    source: entityseg
+    root: ${oc.env:ENTITYSEG_ROOT,/data2/gaojia/datasets/EntitySeg}
+    frames_per_window: 1
+    image_size: ${data.image_size}
+    supervise_actions: false
+source_weights:
+  epic: 1
+  entity: 1
+selection_source: epic
+output_dir: outputs/epic_entityseg
