@@ -1,3 +1,5 @@
+import os
+
 import torch
 from torch import Tensor
 from torch.nn import functional as F
@@ -12,14 +14,49 @@ def pool_centers(points: Tensor, valid: Tensor, weights: Tensor) -> tuple[Tensor
     return _moments(points, valid, weights)
 
 
+def _direct_sums(weights: Tensor, points: Tensor) -> tuple[Tensor, Tensor]:
+    return weights @ points, weights @ points.square()
+
+
+def _blocked_sums(weights: Tensor, points: Tensor) -> tuple[Tensor, Tensor]:
+    """Split the long pixel axis into independent 256-pixel dot products.
+
+    Within each frame the strided weight blocks are views of the existing masks.
+    Stack only the reduced six-channel results, never expand points over slots.
+    """
+    block = 256
+    coords = torch.cat((points, points.square()), dim=-1)
+    tiles = coords.flatten(0, 1).unflatten(1, (-1, block))
+    masks = weights.flatten(0, 1).unflatten(-1, (-1, block)).transpose(1, 2)
+    sums = torch.stack(
+        [
+            torch.bmm(mask, xyz).sum(dim=0)
+            for mask, xyz in zip(masks.unbind(), tiles.unbind(), strict=True)
+        ]
+    ).unflatten(0, weights.shape[:2])
+    return sums.chunk(2, dim=-1)
+
+
+def _weighted_sums(weights: Tensor, points: Tensor) -> tuple[Tensor, Tensor]:
+    pixels = weights.shape[-1]
+    if (
+        weights.is_cuda
+        and pixels >= 16384
+        and pixels % 256 == 0
+        and os.environ.get("E3A_BLOCK_MOMENTS", "0") == "1"
+    ):
+        return _blocked_sums(weights, points)
+    return _direct_sums(weights, points)
+
+
 def _moments(points: Tensor, valid: Tensor, weights: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """Reduce flattened weights with invalid pixel weights already zeroed."""
     points = points.float().masked_fill(~valid[..., None], 0).flatten(2, 3)
     mass = weights.sum(dim=-1)
-    centers = (weights @ points) / mass.clamp_min(1e-6).unsqueeze(-1)
-    variance = (
-        (weights @ points.square()) / mass.clamp_min(1e-6).unsqueeze(-1) - centers.square()
-    ).clamp_min(0)
+    first, second = _weighted_sums(weights, points)
+    denom = mass.clamp_min(1e-6).unsqueeze(-1)
+    centers = first / denom
+    variance = (second / denom - centers.square()).clamp_min(0)
     return centers, (mass > 0) & centers.isfinite().all(dim=-1), variance
 
 

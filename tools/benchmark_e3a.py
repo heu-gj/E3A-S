@@ -5,6 +5,7 @@ import gc
 import itertools
 import json
 import math
+import os
 import statistics
 import time
 from collections import defaultdict
@@ -125,6 +126,7 @@ def _old_measure(predictions, config):
 def reference_geometry():
     # Single-process benchmark only. No model parameters or checkpoint changes.
     with (
+        patch.object(geometry, "_weighted_sums", geometry._direct_sums),
         patch.object(network, "measure_entities", _old_measure),
         patch.object(geometry, "_depth_median", _old_depth_median),
     ):
@@ -305,23 +307,39 @@ def benchmark(case, cfg, prepared, uid, args, row):
         result["frames_per_s"] = case.frames * result["windows_per_s"]
         row["exclusive_stage_ms"] = stages(model, forward, cuda, min(5, args.runs))
         row["original_other_ms"] = original_other_ms(row["exclusive_stage_ms"])
-        if args.compare_geometry:
+        if args.compare_geometry or args.compare_moments:
             current = snapshot(forward)
             if cuda:
                 torch.cuda.empty_cache()
-            with reference_geometry():
+            reference_path = (
+                patch.object(geometry, "_weighted_sums", geometry._direct_sums)
+                if args.compare_moments
+                else reference_geometry()
+            )
+            with reference_path:
                 old = measure(forward, cuda, args.warmup, args.runs)
                 old_stages = stages(model, forward, cuda, min(5, args.runs))
                 reference = snapshot(forward)
+            errors = {}
+            row["max_absolute_error"] = {}
             for name, value in current.items():
-                torch.testing.assert_close(
-                    value,
-                    reference[name],
-                    rtol=0 if name == "depth_median" else 1e-5,
-                    atol=0 if name == "depth_median" else 1e-6,
-                    equal_nan=name == "depth_median",
-                    msg=lambda msg, n=name: f"{n}: {msg}",
-                )
+                if value.is_floating_point():
+                    different = value != reference[name]
+                    diff = (value - reference[name]).abs().masked_fill(~different, 0)
+                    peak = float(diff.max())
+                    row["max_absolute_error"][name] = peak if math.isfinite(peak) else None
+                try:
+                    torch.testing.assert_close(
+                        value,
+                        reference[name],
+                        rtol=0 if name == "depth_median" else 1e-5,
+                        atol=0 if name == "depth_median" else 1e-6,
+                        equal_nan=name == "depth_median",
+                        msg=lambda msg, n=name: f"{n}: {msg}",
+                    )
+                except AssertionError as exc:
+                    errors[name] = str(exc)
+            row["geometry_errors"] = errors
             row["reference_inference"] = old
             row["reference_stage_ms"] = old_stages
             row["reference_original_other_ms"] = original_other_ms(old_stages)
@@ -331,7 +349,7 @@ def benchmark(case, cfg, prepared, uid, args, row):
             row["checked_outputs"] = list(current)
             row["geometry_saved_ms"] = old["median_ms"] - result["median_ms"]
             print(
-                "Geometry check passed, reference stages (ms)",
+                "Reference stages (ms)",
                 {k: round(v, 2) for k, v in old_stages.items()},
             )
             print(
@@ -341,6 +359,17 @@ def benchmark(case, cfg, prepared, uid, args, row):
                 print(
                     f"Peak allocated (MiB) {old['peak_allocated_mib']:.1f} -> {result['peak_allocated_mib']:.1f}"
                 )
+            print(
+                "Center moments (ms)",
+                round(old_stages["center_moments"], 2),
+                "->",
+                round(row["exclusive_stage_ms"]["center_moments"], 2),
+            )
+            print("Max absolute errors", row["max_absolute_error"])
+            if errors:
+                print("Geometry check FAILED:", ", ".join(errors), flush=True)
+                return
+            print("Geometry check passed", flush=True)
         if not args.no_flops:
             try:
                 from torch.utils.flop_counter import FlopCounterMode
@@ -428,7 +457,13 @@ def main():
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--train-runs", type=int, default=3)
-    parser.add_argument(
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument(
+        "--compare-moments",
+        action="store_true",
+        help="Enable CUDA block pooling and isolate its effect against the previous optimized geometry",
+    )
+    comparison.add_argument(
         "--compare-geometry",
         action="store_true",
         help="Replay pre-optimization geometry and check outputs before training",
@@ -445,6 +480,10 @@ def main():
     cuda = args.device == "cuda"
     if cuda and not torch.cuda.is_available():
         parser.error("CUDA unavailable. Run inside the e3a CUDA environment.")
+    if args.compare_moments:
+        if not cuda:
+            parser.error("--compare-moments requires CUDA")
+        os.environ["E3A_BLOCK_MOMENTS"] = "1"
     cfg = load_config(ROOT / "configs", overrides=["experiment=epic_entityseg_detail"])
     if args.random_init:
         cfg.model.backbone_checkpoint = None
@@ -464,6 +503,10 @@ def main():
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
         "pretrained_backbone": not args.random_init,
+        "reference": "direct moments only"
+        if args.compare_moments
+        else ("original geometry" if args.compare_geometry else None),
+        "blocked_moments_requested": os.environ.get("E3A_BLOCK_MOMENTS") == "1",
         "batch_size": 1,
         "warmup": args.warmup,
         "results": [],
@@ -493,6 +536,10 @@ def main():
             print("Parameters:", row["parameters"]["all"], flush=True)
         print("Saved", args.output, flush=True)
     summary(report["results"])
+    if any(row.get("geometry_errors") for row in report["results"]):
+        raise SystemExit(
+            "Geometry mismatch. Inspect geometry_errors in JSON before using the optimized path."
+        )
 
 
 if __name__ == "__main__":

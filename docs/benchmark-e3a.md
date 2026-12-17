@@ -91,3 +91,25 @@ measurement_other. The optimized path reports mask_weights_area separately.
 Depth median is still computed across every pixel. No geometry grid, mask
 resolution or query count changes. Latency depends on the device and Torch
 version. This check does not replace validation across the dataset.
+
+## Isolate center and variance pooling on CUDA
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -u tools/benchmark_e3a.py --random-init --compare-moments --inference-only --no-flops --warmup 5 --runs 30 --output outputs/moments_ab.json
+```
+
+This flag enables blocked pooling in the benchmark process and compares it with
+the direct matrix products from 0e650c6. Both passes retain the optimized median
+and mask filtering. Remove --random-init to use VGGT_OMEGA_CHECKPOINT.
+Run without --inference-only for training measurements on the new path.
+The per-window mask mass, support, precision and resolution stay the same.
+Reordered sums can round differently. Inspect max_absolute_error and
+geometry_errors in the report. Any failed comparison exits nonzero after saving
+the timings. A single input check does not establish dataset accuracy.
+
+For normal training or inference, blocked pooling is opt-in with
+E3A_BLOCK_MOMENTS=1. Leave it unset for the previous implementation.
+Only CUDA inputs with at least 16384 pixels divisible by 256 take the blocked
+path. All EPIC benchmark sizes meet this requirement. No weight conversion
+is needed. Use E3A_BLOCK_MOMENTS=1 with --compare-geometry for the cumulative
+comparison against the original implementation before either optimization.
