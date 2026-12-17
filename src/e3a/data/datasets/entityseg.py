@@ -236,7 +236,7 @@ def build_index(root, *, strict=False):
 
 
 class EntitySegDataset(Dataset):
-    def __init__(self, root, split, image_size):
+    def __init__(self, root, split, image_size, *, buckets=()):
         if split not in {"train", "val"}:
             raise ValueError("EntitySeg supports train and val.")
         self.root = Path(root).expanduser().resolve()
@@ -254,6 +254,17 @@ class EntitySegDataset(Dataset):
                 "SELECT key,name,h,w FROM images WHERE split=? ORDER BY key", (split,)
             ).fetchall()
 
+        self.bucket_sizes = None
+        if buckets:
+            sizes = [tuple(hw) for hw in buckets]
+            if any(len(hw) != 2 or any(x <= 0 or x % 16 for x in hw) for hw in sizes):
+                raise ValueError("EntitySeg bucket dimensions must be positive multiples of 16")
+            # Choose the canvas with the smallest fraction of padding.
+            self.bucket_sizes = [
+                max(sizes, key=lambda hw: min(h * hw[1], w * hw[0]) / max(h * hw[1], w * hw[0]))
+                for _, _, h, w in self.rows
+            ]
+
     def __getstate__(self):
         return {**self.__dict__, "db": None, "pid": None}
 
@@ -269,7 +280,7 @@ class EntitySegDataset(Dataset):
         key, name, h, w = self.rows[index]
         path = self.root / "images" / name
         rgb = _read_rgb(path, (w, h))
-        height, width = self.size or (h, w)
+        height, width = self.bucket_sizes[index] if self.bucket_sizes else self.size or (h, w)
         layout = Letterbox((h, w), (height, width))
         rgb = layout.transform(rgb)
         rgb = torch.from_numpy(rgb).permute(2, 0, 1)

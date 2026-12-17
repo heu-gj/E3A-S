@@ -51,12 +51,14 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
         raise ValueError("Registered depth requires HOI4D.")
     if data.source not in {"hoi4d", "epic_visor"} and data.target_annotations is not None:
         raise ValueError("Verified targets require HOI4D or EPIC VISOR.")
+    if data.entityseg_buckets and data.source != "entityseg":
+        raise ValueError("Aspect buckets are only available for EntitySeg")
     if data.source == "entityseg":
         from .datasets.entityseg import EntitySegDataset
 
         if sequence_ids or data.frames_per_window != 1 or data.paired_windows:
             raise ValueError("EntitySeg uses the original splits and single images.")
-        return EntitySegDataset(data.root, split, data.image_size)
+        return EntitySegDataset(data.root, split, data.image_size, buckets=data.entityseg_buckets)
     if data.source in {"visor", "epic_visor"}:
         if data.paired_windows:
             raise ValueError("VISOR manual masks supply frame-level instances for E3A.")
@@ -123,7 +125,9 @@ def build_dataloader(
         if include_short:
             batching = {"batch_sampler": EpisodeBatchSampler(dataset, batch_size, shuffle=shuffle)}
     # Segment metrics require complete recordings. Test export retains dataset order.
-    if world_size() > 1 and (shuffle or (split == "val" and not segmentation_supervised(config))):
+    if config.data.entityseg_buckets or (
+        world_size() > 1 and (shuffle or (split == "val" and not segmentation_supervised(config)))
+    ):
         batching = {
             "batch_sampler": RankBatches(
                 dataset,

@@ -54,12 +54,12 @@ class PairedWindows(Dataset):
         return tuple(self.dataset[window] for window in self.episodes[index])
 
 
-class EpisodeBatchSampler:
-    """Batch episodes of equal length so every element has real observations."""
+class GroupedBatchSampler:
+    """Form homogeneous batches before shuffling and assigning them to ranks."""
 
     def __init__(
         self,
-        dataset: PairedWindows,
+        keys,
         batch_size: int,
         *,
         shuffle: bool,
@@ -67,9 +67,9 @@ class EpisodeBatchSampler:
     ) -> None:
         if batch_size < 1:
             raise ValueError("Batch size must be positive.")
-        self.groups: dict[int, list[int]] = {}
-        for index, episode in enumerate(dataset.episodes):
-            self.groups.setdefault(len(episode), []).append(index)
+        self.groups = {}
+        for index, key in enumerate(keys):
+            self.groups.setdefault(key, []).append(index)
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.generator = generator
@@ -99,6 +99,13 @@ class EpisodeBatchSampler:
         )
 
 
+class EpisodeBatchSampler(GroupedBatchSampler):
+    def __init__(self, dataset: PairedWindows, batch_size: int, *, shuffle: bool, generator=None):
+        super().__init__(
+            map(len, dataset.episodes), batch_size, shuffle=shuffle, generator=generator
+        )
+
+
 class RankBatches:
     """Stride through the same global batches. Empty tail slots participate only in training."""
 
@@ -108,7 +115,11 @@ class RankBatches:
         self.train = train
         self.seed = seed
         self.generator = torch.Generator()
-        if episodes:
+        if getattr(dataset, "bucket_sizes", None) is not None:
+            self.batches = GroupedBatchSampler(
+                dataset.bucket_sizes, batch_size, shuffle=train, generator=self.generator
+            )
+        elif episodes:
             self.batches = EpisodeBatchSampler(
                 dataset, batch_size, shuffle=train, generator=self.generator
             )

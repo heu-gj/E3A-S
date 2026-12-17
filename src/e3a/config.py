@@ -37,6 +37,7 @@ class DataConfig:
     visor_exhaustive_hands: bool = False
     epic_rgb_root: Path | None = None
     epic_sample_period_sec: float = 0.5
+    entityseg_buckets: list[list[int]] = field(default_factory=list)
 
 
 HOI4DConfig = DataConfig

@@ -1,0 +1,18 @@
+# @package _global_
+defaults:
+  - epic_entityseg
+  - _self_
+
+data:
+  image_size: [432, 768]
+sources:
+  entity:
+    entityseg_buckets:
+      - [384, 864]
+      - [432, 768]
+      - [496, 672]
+      - [576, 576]
+      - [672, 496]
+      - [768, 432]
+      - [864, 384]
+output_dir: outputs/epic_entityseg_buckets

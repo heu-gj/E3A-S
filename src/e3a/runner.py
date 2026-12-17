@@ -108,6 +108,7 @@ def _comparable_contract(contract):
             "visor_exhaustive_hands": False,
             "epic_rgb_root": None,
             "epic_sample_period_sec": 0.5,
+            "entityseg_buckets": [],
             "epic_use_visor_train_only": False,
             "segmentation_manifest": None,
             "supervise_segmentation": None,
