@@ -22,7 +22,9 @@ def main():
     )
     p.add_argument("--rebuild", action="store_true")
     p.add_argument(
-        "--strict", action="store_true", help="Rebuild and fail on unresolved RGB size mismatches."
+        "--strict",
+        action="store_true",
+        help="Rebuild and fail on missing, ambiguous, invalid or oversized images.",
     )
     args = p.parse_args()
     root = args.root.expanduser()

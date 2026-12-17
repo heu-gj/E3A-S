@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import unicodedata
 import warnings
 from contextlib import closing
 from pathlib import Path
@@ -60,6 +61,23 @@ def _header(path, expected):
                 return image.size, orientation, None
     except (Image.DecompressionBombWarning, Image.DecompressionBombError):
         return None, None, "pillow_pixel_limit"
+    except FileNotFoundError:
+        return None, None, "missing_file"
+    except Image.UnidentifiedImageError:
+        return None, None, "unidentified_image"
+
+
+def _resolve_unicode(path, directories):
+    """Only after an exact miss. Never guess between canonical duplicates."""
+    folder = path.parent
+    if folder not in directories:
+        names = {}
+        # Missing directories and permission errors must still fail the build.
+        for entry in folder.iterdir():
+            if entry.is_file():
+                names.setdefault(unicodedata.normalize("NFC", entry.name), []).append(entry.name)
+        directories[folder] = names
+    return directories[folder].get(unicodedata.normalize("NFC", path.name), [])
 
 
 def _read_rgb(path, expected):
@@ -87,6 +105,7 @@ def build_index(root, *, strict=False):
     root = Path(root).expanduser().resolve()
     stamp = signature(root)
     issues = []
+    directories = {}
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         path = Path(tmp) / INDEX
         with closing(sqlite3.connect(path)) as db:
@@ -101,6 +120,7 @@ def build_index(root, *, strict=False):
                 print("Indexing", file.name, flush=True)
                 lookup = {}
                 skipped = corrected = oversized = 0
+                resolved = missing = ambiguous = 0
                 with file.open("rb") as f:
                     for img in ijson.items(f, "images.item"):
                         name = Path(img["file_name"])
@@ -115,11 +135,33 @@ def build_index(root, *, strict=False):
                         if img["id"] in lookup:
                             raise ValueError(f"Duplicate image ID within {file}")
                         h, w = img["height"], img["width"]
-                        size, orientation, reason = _header(root / "images" / name, (w, h))
+                        image_path = root / "images" / name
+                        size, orientation, reason = _header(image_path, (w, h))
+                        if reason == "missing_file":
+                            matches = _resolve_unicode(image_path, directories)
+                            if len(matches) == 1:
+                                actual = name.with_name(matches[0])
+                                issues.append(
+                                    {
+                                        "split": split,
+                                        "file": str(name),
+                                        "resolved_file": str(actual),
+                                        "action": "resolve",
+                                        "reason": "unicode_normalization",
+                                    }
+                                )
+                                resolved += 1
+                                name = actual
+                                size, orientation, reason = _header(root / "images" / name, (w, h))
+                            elif matches:
+                                reason = "ambiguous_filename"
+                                ambiguous += 1
+                            if reason == "missing_file":
+                                missing += 1
                         if size != (w, h) or reason:
                             if reason:
                                 action = "skip"
-                                oversized += 1
+                                oversized += reason.endswith("_pixel_limit")
                             else:
                                 action = _layout(size, (w, h), orientation)
                                 reason = "unconfirmed"
@@ -141,9 +183,7 @@ def build_index(root, *, strict=False):
                                 print(record, flush=True)
                             if action == "skip":
                                 if strict:
-                                    raise ValueError(
-                                        f"Unresolved RGB size mismatch or pixel limit: {record}"
-                                    )
+                                    raise ValueError(f"Unresolved RGB image: {record}")
                                 skipped += 1
                                 lookup[img["id"]] = None
                                 continue
@@ -177,7 +217,9 @@ def build_index(root, *, strict=False):
                         count += 1
                         ignored += skip
                 print(
-                    f"{len(lookup) - skipped}/{len(lookup)} images, EXIF corrected={corrected}, skipped={skipped} (oversized={oversized}), {count} retained masks, {ignored} ignored",
+                    f"{len(lookup) - skipped}/{len(lookup)} images, EXIF corrected={corrected}, "
+                    f"Unicode resolved={resolved}, skipped={skipped} (oversized={oversized}, "
+                    f"missing={missing}, ambiguous={ambiguous}), {count} retained masks, {ignored} ignored",
                     flush=True,
                 )
                 if not lookup or count == ignored:

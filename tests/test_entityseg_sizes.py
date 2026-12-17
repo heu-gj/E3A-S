@@ -92,3 +92,55 @@ def test_oversize_isolation(tmp_path, monkeypatch):
         _read_rgb(folder / "val_2.jpg", (8, 8))
     with pytest.raises(ValueError, match="pixel_limit"):
         build_index(tmp_path, strict=True)
+
+
+def test_unicode_filenames_and_missing_images(tmp_path):
+    import unicodedata
+
+    encoded = coco.encode(np.ones((8, 8), dtype=np.uint8, order="F"))
+    encoded["counts"] = encoded["counts"].decode()
+    for split, group, file in sources(tmp_path):
+        folder = tmp_path / "images" / (group or GROUPS[0])
+        folder.mkdir(parents=True, exist_ok=True)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        actual = f"{split}_personinter_pexels-joão-jesus-3512506.jpg"
+        requested = unicodedata.normalize("NFD", actual)
+        Image.new("RGB", (8, 8), "red").save(folder / actual)
+        if (folder / requested).exists():
+            pytest.skip("Filesystem normalizes Unicode filenames")
+        for suffix in ("Ǻ", "Å\u0301"):
+            Image.new("RGB", (8, 8)).save(folder / f"{split}_{suffix}.jpg")
+        (folder / f"{split}_bad.jpg").write_bytes(b"bad")
+        names = [
+            requested,
+            f"{split}_missing.jpg",
+            f"{split}_A\u030a\u0301.jpg",
+            f"{split}_bad.jpg",
+        ]
+        images = [
+            {
+                "id": i,
+                "file_name": name if group else GROUPS[0] + "/" + name,
+                "width": 8,
+                "height": 8,
+            }
+            for i, name in enumerate(names)
+        ]
+        anns = [{"image_id": i, "segmentation": encoded} for i in range(len(names))]
+        file.write_text(json.dumps({"images": images, "annotations": anns}))
+    build_index(tmp_path)
+    records = [json.loads(line) for line in (tmp_path / REPORT).read_text().splitlines()]
+    assert [r["reason"] for r in records] == [
+        "unicode_normalization",
+        "missing_file",
+        "ambiguous_filename",
+        "unidentified_image",
+    ] * 4
+    with pytest.raises(ValueError, match="missing_file"):
+        build_index(tmp_path, strict=True)
+    for split, count in (("train", 3), ("val", 1)):
+        ds = EntitySegDataset(tmp_path, split, None)
+        assert len(ds) == count
+        assert "joão" in ds[0]["sequence_id"]
+        assert ds[0]["rgb"][0, 0].mean() > 0.9
+        assert (ds[0]["annotations"]["instance_map"] == 1).all()
