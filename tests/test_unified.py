@@ -512,6 +512,7 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
 
         cfg.training.max_batches_per_epoch = None
         cfg.training.preview_every = 4
+        monkeypatch.setenv("E3A_QUICK_EVERY", "2")
         joint = data_sources(cfg)
         epic = build_dataset(joint["epic"], "train")
         assert not epic[0]["annotations"]["mask_available"].any()
@@ -537,6 +538,10 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         assert (tmp_path / "out/previews/visor_latest.jpg").exists()
         assert (tmp_path / "out/previews/anticipation_latest.jpg").exists()
         timing = json.loads((tmp_path / "out/timing_rank0.jsonl").read_text().splitlines()[-1])
+        quick = json.loads((tmp_path / "out/quick_val.jsonl").read_text())
+        assert quick["batch"] == 2
+        assert quick["metrics"]["visor"]["windows"] == 1
+        assert "mean_mask_iou" in quick["metrics"]["entity"]
         assert timing["mean_ms"]["epic"]["forward"] > 0
         assert timing["mean_ms"]["visor"]["backward"] > 0
     assert counts["entity"]["mask_dice"] == 1
@@ -597,7 +602,8 @@ def test_small_and_edge_scores_include_misses():
     scores = stats.compute()
     assert scores["small_mask_targets"] == 2
     assert (
-        scores["mask_recall75"]
+        scores["mean_mask_iou"]
+        == scores["mask_recall75"]
         == scores["small_mask_recall75"]
         == scores["inner_edge_iou_2px"]
         == 0.5

@@ -17,6 +17,7 @@ from .data.action_segmentation import segmentation_supervised
 from .data.loader import uses_memory
 from .distributed import rank, world_size
 from .evaluation.loop import EvaluationResult, evaluate
+from .evaluation.quick import QuickValidation
 from .experiments import (
     action_supervised,
     anticipation_targets,
@@ -369,6 +370,18 @@ def train(
         else None
     )
 
+    quick = None
+    interval = int(os.getenv("E3A_QUICK_EVERY", "0"))
+    sample_batches = int(os.getenv("E3A_QUICK_BATCHES", "8"))
+    if interval < 0 or (interval and sample_batches < 1):
+        raise ValueError("Invalid E3A_QUICK_EVERY or E3A_QUICK_BATCHES")
+    if interval and val_loaders:
+        if any(s.segment_actions or s.use_memory for s in training_sources.values()):
+            raise ValueError("Fixed subset validation requires independent windows")
+        quick = QuickValidation(
+            val_loaders, targets, config.evaluation, device, interval, sample_batches, settings.seed
+        )
+
     def make_state(finished):
         state = {
             "model": model.state_dict(),
@@ -469,6 +482,7 @@ def train(
                 progress=progress,
                 snapshot=snapshot,
                 previews=previews,
+                quick=quick,
                 partial=partial,
             )
             if val_loaders:

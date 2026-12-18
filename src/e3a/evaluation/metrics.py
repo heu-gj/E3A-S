@@ -65,6 +65,7 @@ class EntityMetrics:
     mask_hits75: int = 0
     small_targets: int = 0
     small_hits75: int = 0
+    iou_sum: float = 0.0
     edge_sum: float = 0.0
     edge_targets: int = 0
 
@@ -97,6 +98,7 @@ class EntityMetrics:
             # One assignment for both size strata. Missed instances contribute zero.
             priority = (overlap >= 0.75).float() * (1 + min(overlap.shape)) + overlap
             rows, cols = linear_sum_assignment(-priority.cpu().numpy())
+            self.iou_sum += float(overlap[rows, cols].sum())
             hits = overlap[rows, cols] >= 0.75
             self.mask_hits75 += int(hits.sum())
             self.small_hits75 += int((hits & small[cols]).sum())
@@ -122,6 +124,7 @@ class EntityMetrics:
             "duplicate_rate": self.extra_matches / self.predicted_slots
             if self.predicted_slots
             else None,
+            "mean_mask_iou": self.iou_sum / count if count else None,
             "visible_targets": count,
             "mask_matches": self.mask_matches,
             "mask_recall75": self.mask_hits75 / count if count else None,
@@ -208,6 +211,7 @@ class ContactMetrics:
 
     def compute(self) -> dict[str, int | float | None]:
         return {
+            "matched_contact_accuracy": self.hits / self.matched if self.matched else None,
             "contact_labels": self.labels,
             "contact_matched": self.matched,
             "contact_recall": self.hits / self.labels if self.labels else None,

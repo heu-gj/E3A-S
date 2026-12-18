@@ -167,6 +167,7 @@ class Progress:
 
 def validation_table(results):
     columns = {
+        "MaskIoU": "mean_mask_iou",
         "AnnPrec": "annotated_mask_precision",
         "DupRate": "duplicate_rate",
         "Masks@75": "mask_recall75",
@@ -181,6 +182,26 @@ def validation_table(results):
         for key in columns.values():
             row += f"{m[key]:11.2%}" if m.get(key) is not None else f"{'-':>11}"
         print(row, flush=True)
+        extra = {
+            "ActiveQ": "active_queries_per_labeled_frame",
+            "ContactAcc(matched)": "matched_contact_accuracy",
+            "ContactRec": "contact_recall",
+        }
+        if m.get("visible_targets") or m.get("contact_labels"):
+            print(
+                "  "
+                + "  ".join(
+                    f"{label} "
+                    + (
+                        format(m[key], ".2f" if label == "ActiveQ" else ".2%")
+                        if m.get(key) is not None
+                        else "-"
+                    )
+                    for label, key in extra.items()
+                )
+                + f"  Contacts matched {m.get('contact_matched', 0)}/{m.get('contact_labels', 0)}",
+                flush=True,
+            )
         if "future_action_top5_macro_recall" in m:
             action = {
                 "Verb@1": "future_verb_accuracy_all",

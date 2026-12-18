@@ -184,3 +184,60 @@ def test_cache_reuse_and_file_change(tmp_path, monkeypatch):
     source.write_bytes(b"12")
     cached_arrays("entity", [source], 5, build)
     assert len(calls) == 3
+
+
+def test_quick_disjoint_fixed_batches():
+    from e3a.evaluation.quick import fixed_loader
+
+    data = list(range(55))
+    sampler = RankBatches(data, 4, train=False, seed=5)
+    original = DataLoader(data, batch_sampler=sampler)
+    ranks = []
+    for i in range(2):
+        sampler.rank = i
+        sampler.world = 2
+        loader = fixed_loader(original, 7, 42)
+        ranks.append(list(loader.batch_sampler))
+        assert ranks[-1] == list(loader.batch_sampler)
+    assert len(ranks[0]) + len(ranks[1]) == 7
+    assert not {x for b in ranks[0] for x in b}.intersection(x for b in ranks[1] for x in b)
+    assert sampler.total == 14
+
+
+def test_live_speed_diagnostics(tmp_path, capsys):
+    import runpy
+    import time
+    from pathlib import Path
+
+    from e3a.training.timing import BatchTimer
+
+    report = runpy.run_path(str(Path(__file__).parents[1] / "tools" / "diagnose_speed.py"))[
+        "report"
+    ]
+    timer = BatchTimer(torch.device("cpu"), Progress(tmp_path, 1, 1, "train", 1, 1))
+    timer.begin("epic", time.perf_counter())
+    for k in (
+        "forward",
+        "local_loss",
+        "stats_sync",
+        "local_loss",
+        "check_sync",
+        "loss",
+        "backward",
+        "update",
+    ):
+        timer.mark(k)
+    row = timer.finish(1)["epic"]
+    assert row["loss"] == pytest.approx(
+        sum(row[k] for k in ("local_loss", "stats_sync", "check_sync")), abs=0.021
+    )
+    first = tmp_path / "timing_rank0.jsonl"
+    second = tmp_path / "timing_rank1.jsonl"
+    second.write_text(first.read_text() + '{"epoch":')
+    report(tmp_path, 10, "epic", 2)
+    assert "paired steps: 1" in capsys.readouterr().out
+    old = json.loads(first.read_text())
+    old.pop("steps_ms")
+    second.write_text(json.dumps(old) + "\n")
+    report(tmp_path, 10, "epic", 2)
+    assert "interval means" in capsys.readouterr().out

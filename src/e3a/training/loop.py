@@ -54,6 +54,7 @@ def train_epoch(
     progress=None,
     snapshot=None,
     previews=None,
+    quick=None,
     partial=None,
 ) -> EpochResult:
     model.train()
@@ -165,6 +166,8 @@ def train_epoch(
             and (done == 20 or done % config.preview_every == 0 or done == progress.total)
         ):
             previews.save(model, progress.epoch, done)
+        if quick and progress:
+            quick(model, progress, done)
 
     limit = config.max_batches_per_epoch
     if limit is not None:
@@ -394,8 +397,12 @@ class _DistributedLoss(nn.Module):
         values = torch.stack([sums.get(key, zero).detach().double() for key in names])
         numbers = values.new_tensor([counts.get(key, 0) for key in names])
         stats = torch.stack([values, numbers])
+        if timer:
+            timer.mark("local_loss")
         dist.all_reduce(stats)
         totals, sizes = stats.tolist()
+        if timer:
+            timer.mark("stats_sync")
         global_counts = {key: int(n) for key, n in zip(names, sizes, strict=True) if n}
         if not all(math.isfinite(x) for x in totals):
             raise FloatingPointError("Non-finite distributed loss. Optimizer step skipped.")
@@ -405,8 +412,12 @@ class _DistributedLoss(nn.Module):
             objective = objective + value * (world_size() * weights[name] / global_counts[name])
         # Agree on failure before backward, so peers never wait in a gradient collective.
         invalid = (~objective.detach().isfinite()).int()
+        if timer:
+            timer.mark("local_loss")
         dist.all_reduce(invalid)
         if invalid.item():
             raise FloatingPointError("Non-finite distributed objective. Optimizer step skipped.")
+        if timer:
+            timer.mark("check_sync")
         global_sums = {key: stats[0, i] for i, key in enumerate(names) if key in global_counts}
         return objective, global_sums, global_counts
