@@ -156,3 +156,31 @@ def test_three_source_epoch_and_resume():
     assert len(stream) == 12
     assert Counter(key for key, _, _ in batches) == {"epic": 6, "visor": 3, "entity": 3}
     assert list(stream.from_batch(7)) == batches[7:]
+
+
+def test_cache_reuse_and_file_change(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from e3a.data.cache import cached_arrays
+
+    monkeypatch.setenv("E3A_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(
+        "e3a.data.cache.shutil.disk_usage", lambda _: SimpleNamespace(free=100 * 1024**3)
+    )
+    source = tmp_path / "example"
+    source.write_bytes(b"1")
+    calls = []
+
+    def build():
+        calls.append(1)
+        return np.array([1, 2, 3], dtype=np.uint8), np.array([-1, 3], dtype=np.int32)
+
+    for size in [4, 4, 5]:
+        rgb, ids = cached_arrays("entity", [source], size, build)
+        assert rgb.tolist() == [1, 2, 3] and ids.tolist() == [-1, 3]
+    assert len(calls) == 2
+    source.write_bytes(b"12")
+    cached_arrays("entity", [source], 5, build)
+    assert len(calls) == 3

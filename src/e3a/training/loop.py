@@ -1,4 +1,5 @@
 import math
+import time
 from dataclasses import dataclass, field
 from itertools import islice
 
@@ -23,6 +24,7 @@ from .backbone import configure_backbone_mode
 from .geometry import geometry_losses
 from .losses import compute_entity_loss
 from .sources import SourceBatches, TrainingSource
+from .timing import BatchTimer
 
 
 @dataclass(frozen=True)
@@ -128,10 +130,23 @@ def train_epoch(
         )
         batches = (("default", source, batch) for batch in loader)
 
+    timer = BatchTimer(device, progress) if progress and progress.every else None
+    details = {}
+
     def report():
         done = steps + skipped
         if progress:
-            progress.update(done, step=steps, skipped=skipped, lr=optimizer.param_groups[0]["lr"])
+            timing = timer.finish(done) if timer else {}
+            progress.update(
+                done,
+                step=steps,
+                skipped=skipped,
+                lr=optimizer.param_groups[0]["lr"],
+                source=source_name,
+                losses=details,
+                source_steps=source_steps,
+                timing_ms=timing,
+            )
         if snapshot and config.save_every and done % config.save_every == 0 and done < len(loader):
             snapshot(
                 {
@@ -154,7 +169,10 @@ def train_epoch(
     limit = config.max_batches_per_epoch
     if limit is not None:
         limit = max(0, limit - steps - skipped)
+    wait_start = time.perf_counter()
     for source_name, source, batch in islice(batches, limit):
+        if timer:
+            timer.begin(source_name, wait_start)
         if progress:
             batch = progress.filter(batch)
         optimizer.zero_grad(set_to_none=True)
@@ -168,6 +186,7 @@ def train_epoch(
                 weights,
                 anticipation_config,
                 memory_config,
+                timer,
             )
         else:
             batch_sums, batch_counts = _batch_losses(
@@ -179,26 +198,43 @@ def train_epoch(
                 weights,
                 anticipation_config,
                 memory_config,
+                timer,
             )
             objective = sum(
                 weights[name] * value / batch_counts[name] for name, value in batch_sums.items()
             )
+        if timer:
+            timer.mark("loss")
         if not batch_counts:
             if parallel is not None:
                 objective.backward()  # Finish the reducer even on a wholly unlabeled step.
             skipped += 1
             report()
+            wait_start = time.perf_counter()
             continue
         if parallel is None and not torch.isfinite(objective):
             raise FloatingPointError("Non-finite entity loss. Optimizer step skipped.")
 
         objective.backward()
+        if timer:
+            timer.mark("backward")
         nn.utils.clip_grad_norm_(optimized_parameters, max_norm, error_if_nonfinite=True)
         optimizer.step()
+        if timer:
+            timer.mark("update")
         steps += 1
+        # Transfer detached scalar losses in one operation, then reuse for all logs.
+        values = dict(
+            zip(
+                batch_sums,
+                torch.stack([v.detach() for v in batch_sums.values()]).tolist(),
+                strict=True,
+            )
+        )
         if progress:
+            details[source_name] = {k: v / batch_counts[k] for k, v in values.items()}
             progress.latest[source_name] = sum(
-                weights[k] * v.detach().item() / batch_counts[k] for k, v in batch_sums.items()
+                weights[k] * v for k, v in details[source_name].items()
             )
         elif config.log_every and steps % config.log_every == 0 and rank() == 0:
             total = sum(
@@ -210,12 +246,13 @@ def train_epoch(
             )
         source_steps[source_name] = source_steps.get(source_name, 0) + 1
         source_counts = source_loss_counts.setdefault(source_name, {})
-        for name, value in batch_sums.items():
+        for name, value in values.items():
             counts[name] = counts.get(name, 0) + batch_counts[name]
             source_counts[name] = source_counts.get(name, 0) + batch_counts[name]
-            sums[name] = sums.get(name, 0.0) + value.detach().item()
+            sums[name] = sums.get(name, 0.0) + value
 
         report()
+        wait_start = time.perf_counter()
 
     if not steps:
         raise ValueError("The training epoch has no batch with valid supervision.")
@@ -227,7 +264,7 @@ def train_epoch(
 
 
 def _batch_losses(
-    model, batch, source, config, device, weights, anticipation_config, memory_config
+    model, batch, source, config, device, weights, anticipation_config, memory_config, timer=None
 ):
     """One forward graph covers an entire episode, including all reused parameters."""
     if not batch:
@@ -244,6 +281,8 @@ def _batch_losses(
     batch_counts: dict[str, int] = {}
     segment_actions = source.segment_actions and weights.get("action_segmentation", 0) > 0
     for index, window in enumerate(windows):
+        if timer and index:
+            timer.mark("loss")
         predictions, memory = forward_window(
             model,
             window,
@@ -254,6 +293,8 @@ def _batch_losses(
             use_memory=source.use_memory,
             segment_actions=segment_actions,
         )
+        if timer:
+            timer.mark("forward")
         previous_cutoff = window["cutoff_sec"] if pair else None
         forecast_context = predictions.get("forecast_context") if shared_context else None
         if segment_actions:
@@ -333,7 +374,9 @@ class _DistributedLoss(nn.Module):
         # Empty ranks must trigger a reducer hook. Never pass this scalar to the optimizer.
         self.anchor = nn.Parameter(torch.zeros((), device=device))
 
-    def forward(self, batch, source, config, device, weights, anticipation_config, memory_config):
+    def forward(
+        self, batch, source, config, device, weights, anticipation_config, memory_config, timer=None
+    ):
         sums, counts = _batch_losses(
             self.model,
             batch,
@@ -343,6 +386,7 @@ class _DistributedLoss(nn.Module):
             weights,
             anticipation_config,
             memory_config,
+            timer,
         )
         names = sorted(weights)
         # All ranks use identical collective sizes, even if only one has hand or mask labels.

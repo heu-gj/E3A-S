@@ -1,5 +1,7 @@
 """Fixed validation examples for visual checks during joint training."""
 
+import csv
+import json
 import warnings
 from copy import copy
 
@@ -9,6 +11,8 @@ import torch
 
 from .artifacts import atomic_output
 from .data.collate import collate_windows
+from .data.video import Letterbox
+from .evaluation.anticipation import decode_forecasts
 from .models.episode import forward_window
 
 
@@ -80,6 +84,57 @@ def render(model, example, device, config, label):
     )
 
 
+def _names(root, kind):
+    path = root / f"EPIC_100_{kind}_classes.csv"
+    if not path.is_file():
+        return {}
+    with path.open(encoding="utf-8-sig") as stream:
+        return {
+            row["id"]: row["key"] for row in csv.DictReader(stream) if "id" in row and "key" in row
+        }
+
+
+@torch.inference_mode()
+def action_preview(model, batch, device, labels):
+    out, _ = forward_window(model, batch, device, use_memory=False, segment_actions=False)
+    forecast = decode_forecasts(out, model.action_labels, noun_labels=model.noun_labels)[0]
+    event = batch["annotations"]["action_segments"][0][0]
+    gt = (event.label, event.noun)
+
+    def title(pair):
+        v, n = pair
+        return f"{labels[0].get(v, v)} / {labels[1].get(n, n)}"
+
+    sample = batch["sample_id"][0]
+    record = {
+        "sample": sample,
+        "gt": gt,
+        "top5": forecast.top_actions,
+        "hit": gt in forecast.top_actions,
+    }
+    frames = batch["rgb"][0].permute(0, 2, 3, 1).mul(255).round().clamp(0, 255).byte().numpy()
+    grid = np.zeros((144 * ((len(frames) + 3) // 4) + 214, 1024, 3), dtype=np.uint8)
+    for i, frame in enumerate(frames):
+        r, c = divmod(i, 4)
+        fit = Letterbox(frame.shape[:2], (144, 256))
+        grid[r * 144 : r * 144 + 144, c * 256 : c * 256 + 256] = fit.transform(frame)
+    lines = [f"{sample}   GT: {title(gt)}   Top5 hit: {record['hit']}"] + [
+        f"{j}. {title(pair)}" for j, pair in enumerate(forecast.top_actions, 1)
+    ]
+    for j, line in enumerate(lines):
+        cv2.putText(
+            grid,
+            line,
+            (14, grid.shape[0] - 183 + j * 33),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.72,
+            (100, 235, 180) if j == 0 else (245, 245, 245),
+            1,
+            cv2.LINE_AA,
+        )
+    return grid, record
+
+
 class Previews:
     def __init__(self, directory, loaders, configs, device, evaluation):
         self.directory = directory / "previews"
@@ -91,6 +146,12 @@ class Previews:
                 configs[name].data.source == "epic_visor" and configs[name].data.epic_separate_visor
             )
         }
+        self.action_batch = None
+        self.action_labels = None
+        if "epic" in loaders and configs["epic"].data.epic_separate_visor:
+            self.sources["anticipation"] = (loaders["epic"].dataset, False)
+            root = configs["epic"].data.epic_annotations
+            self.action_labels = (_names(root, "verb"), _names(root, "noun"))
         self.examples = {}
         self.device = device
         self.evaluation = evaluation
@@ -103,13 +164,33 @@ class Previews:
             with torch.random.fork_rng(devices=devices):
                 for name, (dataset, epic) in self.sources.items():
                     try:
-                        if name not in self.examples:
+                        if name == "anticipation":
+                            if self.action_batch is None:
+                                for i in range(min(12, len(dataset))):
+                                    item = dataset[i]
+                                    if "_decode_error" not in item:
+                                        self.action_batch = collate_windows([item])
+                                        break
+                            if self.action_batch is None:
+                                raise ValueError("No readable EPIC preview window")
+                            image, record = action_preview(
+                                model, self.action_batch, self.device, self.action_labels
+                            )
+                            record.update(epoch=epoch, batch=done)
+                            with atomic_output(self.directory / "anticipation_latest.json") as tmp:
+                                tmp.write_text(json.dumps(record, indent=2))
+                            print(
+                                f"\nEPIC {record['sample']} GT={record['gt']} Top5={record['top5']} hit={record['hit']}",
+                                flush=True,
+                            )
+                        elif name not in self.examples:
                             # Keep lazy SQLite connections off the dataset sent to spawned workers.
                             self.examples[name] = _example(copy(dataset), epic)
                         label = f"{name} E{epoch} B{done}"
-                        image = render(
-                            model, self.examples[name], self.device, self.evaluation, label
-                        )
+                        if name != "anticipation":
+                            image = render(
+                                model, self.examples[name], self.device, self.evaluation, label
+                            )
                         ok, encoded = cv2.imencode(
                             ".jpg",
                             cv2.cvtColor(image, cv2.COLOR_RGB2BGR),

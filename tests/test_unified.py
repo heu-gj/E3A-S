@@ -496,6 +496,18 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         ],
     )
     if three:
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("E3A_CACHE_DIR", str(tmp_path / "cache"))
+        monkeypatch.setattr(
+            "e3a.data.cache.shutil.disk_usage", lambda _: SimpleNamespace(free=100 * 1024**3)
+        )
+        before = ds[0]
+        after = ds[0]
+        assert torch.equal(before["rgb"], after["rgb"])
+        assert torch.equal(
+            before["annotations"]["instance_map"], after["annotations"]["instance_map"]
+        )
         from e3a.experiments import data_sources
 
         cfg.training.max_batches_per_epoch = None
@@ -523,6 +535,10 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         assert "future_action" not in counts["visor"]
         assert result.validations["visor"].metrics["windows"] == 1
         assert (tmp_path / "out/previews/visor_latest.jpg").exists()
+        assert (tmp_path / "out/previews/anticipation_latest.jpg").exists()
+        timing = json.loads((tmp_path / "out/timing_rank0.jsonl").read_text().splitlines()[-1])
+        assert timing["mean_ms"]["epic"]["forward"] > 0
+        assert timing["mean_ms"]["visor"]["backward"] > 0
     assert counts["entity"]["mask_dice"] == 1
     assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
     assert counts["epic"]["future_action"] == (2 if three else 1)

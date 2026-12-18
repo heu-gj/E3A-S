@@ -92,7 +92,40 @@ class Progress:
         width = max(1, min(38, self.width - len(prefix) - len(suffix) - 11))
         bar = ("━" * int(width * ratio)).ljust(width, "─")
         row = f"{prefix} {ratio:6.1%} {bar} {suffix}"
-        if start:
+        if train and fields.get("timing_ms"):
+            if self.live:
+                print()
+            columns = {
+                "future_verb": "Verb",
+                "future_noun": "Noun",
+                "future_action": "Action",
+                "mask_bce": "Mask",
+                "mask_dice": "Dice",
+                "mask_boundary": "Edge",
+                "entity_no_object": "NoObj",
+                "visibility": "Vis",
+                "contact": "Contact",
+            }
+            print(
+                f"Updates {fields['step']} | skipped {fields['skipped']} | LR {fields['lr']:.3g} | elapsed {elapsed / 60:.1f} min"
+            )
+            for name, parts in fields["losses"].items():
+                print(
+                    f"  {name:<7} "
+                    + "  ".join(
+                        f"{label} {parts[k]:.3f}" for k, label in columns.items() if k in parts
+                    )
+                )
+            print("  Rank0 ms/batch       Data   Forward   Loss+DDP   Backward   Update")
+            for name, values in fields["timing_ms"].items():
+                print(
+                    f"  {name:<8} n={values['batches']:<3}"
+                    + "".join(
+                        f"{values[k]:10.1f}"
+                        for k in ("data", "forward", "loss", "backward", "update")
+                    )
+                )
+        if start or fields.get("timing_ms"):
             print(
                 header
                 + (
@@ -112,6 +145,8 @@ class Progress:
             print(row, flush=True)
         if not log:
             return
+        if self.live and fields.get("timing_ms") and i != self.total:
+            print()
         record = dict(
             time=time.time(),
             epoch=self.epoch,
@@ -138,7 +173,6 @@ def validation_table(results):
         "Small@75": "small_mask_recall75",
         "EdgeIoU": "inner_edge_iou_2px",
         "HandRec": "hand_mask_recall",
-        "ActionR5": "future_action_top5_macro_recall",
     }
     print(f"{'Val':<12} {'Windows':>8} {'Excluded':>8}" + "".join(f"{k:>11}" for k in columns))
     for name, result in results.items():
@@ -147,3 +181,18 @@ def validation_table(results):
         for key in columns.values():
             row += f"{m[key]:11.2%}" if m.get(key) is not None else f"{'-':>11}"
         print(row, flush=True)
+        if "future_action_top5_macro_recall" in m:
+            action = {
+                "Verb@1": "future_verb_accuracy_all",
+                "VerbR5": "future_verb_top5_macro_recall",
+                "NounR5": "future_noun_top5_macro_recall",
+                "ActionR5": "future_action_top5_macro_recall",
+            }
+            print(
+                "  Anticipation  "
+                + "  ".join(
+                    f"{label} {m[key]:.2%}" if m.get(key) is not None else f"{label} -"
+                    for label, key in action.items()
+                ),
+                flush=True,
+            )

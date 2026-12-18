@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from ..cache import cached_arrays
 from ..video import Letterbox
 
 GROUPS = ("entity_01_11580", "entity_02_11598", "entity_03_10049")
@@ -271,7 +272,7 @@ class EntitySegDataset(Dataset):
     def __len__(self):
         return len(self.rows)
 
-    def __getitem__(self, index):
+    def _decode(self, index):
         from pycocotools import mask as coco
 
         if self.pid != os.getpid():
@@ -283,7 +284,6 @@ class EntitySegDataset(Dataset):
         height, width = self.bucket_sizes[index] if self.bucket_sizes else self.size or (h, w)
         layout = Letterbox((h, w), (height, width))
         rgb = layout.transform(rgb)
-        rgb = torch.from_numpy(rgb).permute(2, 0, 1)
         ids = np.zeros(layout.content, dtype=np.int32)
         rows = self.db.execute(
             "SELECT counts,ignored FROM masks WHERE img=? ORDER BY rowid", (key,)
@@ -294,7 +294,19 @@ class EntitySegDataset(Dataset):
                 cv2.resize(mask, layout.content[::-1], interpolation=cv2.INTER_NEAREST_EXACT) != 0
             )
             ids[inside] = np.where((ids[inside] == 0) & (not ignored), i, -1)
-        masks = torch.from_numpy(layout.pad(ids, -1))[None]
+        return rgb, layout.pad(ids, -1)
+
+    def __getitem__(self, index):
+        key, name, h, w = self.rows[index]
+        size = self.bucket_sizes[index] if self.bucket_sizes else self.size
+        rgb, ids = cached_arrays(
+            "entity",
+            [self.root / "images" / name, self.root / INDEX],
+            (key, h, w, size),
+            lambda: self._decode(index),
+        )
+        rgb = torch.from_numpy(rgb).permute(2, 0, 1)
+        masks = torch.from_numpy(ids)[None]
         return {
             "sequence_id": name,
             "rgb": rgb[None].float() / 255,

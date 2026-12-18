@@ -22,6 +22,26 @@ def build_entity_targets(
     annotations: dict, index: int, device: torch.device, *, frame_valid: Tensor | None = None
 ) -> EntityTargets:
     """Build clip-local tracks from labeled pixels, preserving partial supervision."""
+    available_cpu = annotations["mask_available"][index]
+    if (
+        available_cpu.device.type == "cpu"
+        and not available_cpu.any()
+        and "track_absent" not in annotations
+    ):
+        # Action-only EPIC windows have no mask targets. Avoid dense host transfers.
+        t, h, w = annotations["instance_map"][index].shape
+        off = torch.zeros(t, dtype=torch.bool, device=device)
+        return EntityTargets(
+            off.new_empty((t, 0, h, w)),
+            torch.empty(t, 0, 4, device=device),
+            off.new_empty((t, 0)),
+            off[:, None, None].expand(t, h, w),
+            off,
+            torch.empty(0, dtype=annotations["instance_map"].dtype, device=device),
+            off,
+            None,
+            off,
+        )
     instances = annotations["instance_map"][index].to(device)
     available = annotations["mask_available"][index].to(device)
     if frame_valid is not None:

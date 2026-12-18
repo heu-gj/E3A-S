@@ -26,7 +26,7 @@ if [[ -s "$output/last.pt" ]]; then
     resume=(--checkpoint "$output/last.pt")
 fi
 bash tools/train_epic_visor.sh "output_dir=$output" \
-    "loader.batch_size=$batch" loader.num_workers=2 training.epochs=10 \
+    "loader.batch_size=$batch" "loader.num_workers=${E3A_WORKERS:-2}" training.epochs=10 \
     training.learning_rate=0.0001 training.weight_decay=0.01 \
     training.freeze_backbone=true training.max_grad_norm=1.0 \
     training.log_every=20 training.save_every=500 training.preview_every=500 data.epic_skip_bad_rgb=true \

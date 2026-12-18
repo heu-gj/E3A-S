@@ -13,6 +13,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from ...config import DataConfig
+from ..cache import cached_arrays
 from ..grounding import Grounding, read_links, resolve_grounding
 from ..video import Letterbox, read_frames_with_layout, video_info
 from .hoi4d_annotations import ActionSegment
@@ -515,8 +516,16 @@ class VISORDataset(Dataset):
         if media.suffix.lower() == ".mp4":
             # The official index starts at one, OpenCV video positions at zero.
             indices = [frame.index - 1 for frame in window.frames]
+
+            def decode():
+                rgb, fit = read_frames_with_layout(media, indices, self.image_size)
+                return rgb, np.asarray(fit.source)
+
             try:
-                decoded, layout = read_frames_with_layout(media, indices, self.image_size)
+                decoded, original = cached_arrays(
+                    "epic", [media], (indices, self.image_size), decode
+                )
+                layout = Letterbox(tuple(map(int, original)), self.image_size or decoded.shape[1:3])
             except (OSError, cv2.error):
                 # Reopen and start earlier in case the original seek landed on a bad GOP.
                 try:

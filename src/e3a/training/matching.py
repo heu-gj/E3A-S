@@ -21,6 +21,9 @@ def match_entities(
     slot_valid: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Assign each labeled track to one slot for the entire observation window."""
+    if not targets.visible.shape[1]:
+        empty = targets.instance_ids.new_empty(0, dtype=torch.long)
+        return empty, empty
     logits = prediction["mask_logits"].float()
     num_slots = logits.shape[1]
     num_tracks = targets.visible.shape[1]
