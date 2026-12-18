@@ -703,3 +703,19 @@ def test_epic_decode_retry_and_exclusion(unified_clip, monkeypatch):
     record = build_dataset(unified_clip, "train")[0]["_decode_error"]
     assert record["sample"] == "clip"
     assert record["frames"] == list(range(2, 17, 2))
+
+
+def test_visor_alignment_search(unified_clip, tmp_path):
+    import runpy
+
+    from e3a.data.video import read_frames
+
+    check = runpy.run_path(str(ROOT / "tools/check_visor_alignment.py"))["check"]
+    dataset = build_dataset(unified_clip, "train")
+    frame = dataset.windows[0].frames[-1]
+    ref = read_frames(frame.path, [frame.index - 3], (64, 64))[0]
+    assert cv2.imwrite(str(frame.visor_image), cv2.cvtColor(ref, cv2.COLOR_RGB2BGR))
+    report = check(dataset, 0, 7, 4, tmp_path)
+    assert report["best_offset"] == -2
+    assert report["input_mae"] > report["best_mae"]
+    assert (tmp_path / "P01_01_w0_f8.png").is_file()
