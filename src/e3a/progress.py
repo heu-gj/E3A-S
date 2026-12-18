@@ -1,7 +1,12 @@
-"""Line-oriented output stays readable in tmux, tee and detached jobs."""
+"""Live progress in terminals and periodic records in redirected runs."""
 
 import json
+import os
+import shutil
+import sys
 import time
+
+import torch
 
 from .distributed import rank
 
@@ -12,6 +17,8 @@ class Progress:
         self.phase = phase
         self.epoch, self.epochs = epoch, epochs
         self.total, self.every, self.offset = total, every, offset
+        self.live = sys.stdout.isatty() or os.getenv("E3A_LIVE") == "1"
+        self.width = shutil.get_terminal_size((110, 24)).columns - 1
         self.started = time.monotonic()
         self.latest = {}
         self.failed = 0
@@ -44,24 +51,62 @@ class Progress:
             self.update(i)
 
     def update(self, i, *, start=False, **fields):
-        if (
-            not self.every
-            or rank()
-            or not (start or i == self.total or i % self.every == 0 or i == self.offset + 1)
-        ):
+        if not self.every or rank():
+            return
+        log = start or i == self.total or i % self.every == 0 or i == self.offset + 1
+        if not log and not self.live:
             return
         elapsed = time.monotonic() - self.started
         speed = (i - self.offset) / max(elapsed, 1e-8)
         eta = round((self.total - i) / speed) if speed else None
         duration = "--" if eta is None else f"{eta // 3600:02}:{eta // 60 % 60:02}:{eta % 60:02}"
         ratio = i / max(1, self.total)
-        bar = ("#" * int(20 * ratio)).ljust(20, "-")
-        losses = " ".join(f"{k}={v:.4f}" for k, v in self.latest.items())
-        extra = " ".join(f"{k}={v}" for k, v in fields.items())
-        print(
-            f"Epoch {self.epoch}/{self.epochs} {self.phase} [{bar}] {i}/{self.total} {ratio:.1%} {speed:.2f} batch/s ETA {duration} {losses} {extra}",
-            flush=True,
-        )
+        gpu = torch.cuda.memory_reserved() / 2**30 if torch.cuda.is_available() else 0
+        train = self.phase == "train"
+        prefix = f"{self.epoch}/{self.epochs: <3} {self.phase:<10} {gpu:5.1f}G"
+        header = "Epoch Stage      GPU_mem"
+        if train and self.width >= 96:
+            header += "    EPIC  Entity      LR"
+
+            def loss(key):
+                return f"{self.latest[key]:7.3f}" if key in self.latest else "      -"
+
+            prefix += f" {loss('epic')} {loss('entity')} {fields.get('lr', 0):7.1g}"
+        if train and 78 <= self.width < 96:
+            header += "   EPIC Entity"
+            prefix += "".join(
+                f"{self.latest[k]:6.2f}" if k in self.latest else "     -"
+                for k in ("epic", "entity")
+            )
+        if self.width < 78:
+            prefix = f"{self.epoch}/{self.epochs} {self.phase}"
+            header = "Epoch Stage"
+        suffix = f"{i}/{self.total} {speed:.2f}it/s ETA {duration}"
+        if self.width < 96:
+            suffix = f"{i}/{self.total} {duration}"
+        width = max(1, min(38, self.width - len(prefix) - len(suffix) - 11))
+        bar = ("━" * int(width * ratio)).ljust(width, "─")
+        row = f"{prefix} {ratio:6.1%} {bar} {suffix}"
+        if start:
+            print(
+                header
+                + (
+                    "    Progress   Batches   Speed   ETA"
+                    if self.width >= 96
+                    else "    Progress  Batches   ETA"
+                ),
+                flush=True,
+            )
+        if self.live:
+            print(
+                "\r" + row[: self.width].ljust(self.width),
+                end="\n" if i == self.total else "",
+                flush=True,
+            )
+        else:
+            print(row, flush=True)
+        if not log:
+            return
         record = dict(
             time=time.time(),
             epoch=self.epoch,
@@ -69,6 +114,7 @@ class Progress:
             batch=i,
             total=self.total,
             eta_sec=eta,
+            gpu_reserved_gib=gpu,
             batches_per_sec=speed,
             latest_loss=self.latest,
             local_decode_failures=self.failed,
@@ -77,3 +123,20 @@ class Progress:
         self.directory.mkdir(parents=True, exist_ok=True)
         with (self.directory / "progress.jsonl").open("a", encoding="utf8") as out:
             print(json.dumps(record, allow_nan=False), file=out)
+
+
+def validation_table(results):
+    columns = {
+        "Masks@75": "mask_recall75",
+        "Small@75": "small_mask_recall75",
+        "EdgeIoU": "inner_edge_iou_2px",
+        "HandRec": "hand_mask_recall",
+        "ActionR5": "future_action_top5_macro_recall",
+    }
+    print(f"{'Val':<12} {'Windows':>8} {'Excluded':>8}" + "".join(f"{k:>11}" for k in columns))
+    for name, result in results.items():
+        m = result.metrics
+        row = f"{name:<12} {m.get('windows', '-'):>8} {m.get('excluded_decode_windows', 0):>8}"
+        for key in columns.values():
+            row += f"{m[key]:11.2%}" if m.get(key) is not None else f"{'-':>11}"
+        print(row, flush=True)

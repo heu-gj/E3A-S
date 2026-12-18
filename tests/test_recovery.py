@@ -90,3 +90,55 @@ def test_resume_train_and_validation(tmp_path, monkeypatch):
     assert result.optimizer_steps == 5 and len(seen) == 6
     assert runner.load_checkpoint(path)["epoch"] == 1
     assert result.best_checkpoint.is_file()
+
+
+def test_live_progress(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("E3A_LIVE", "1")
+    monkeypatch.setenv("COLUMNS", "130")
+    progress = Progress(tmp_path, 2, 10, "train", 500, 20, 100)
+    progress.latest.update(epic=4.2, entity=1.3)
+    progress.update(102, lr=1e-4)
+    line = capsys.readouterr().out
+    assert "\r" in line and "102/500" in line and "4.200" in line and "ETA" in line
+    assert len((tmp_path / "progress.jsonl").read_text().splitlines()) == 1
+
+
+def test_fixed_preview(tmp_path):
+    from types import SimpleNamespace
+
+    import cv2
+
+    from e3a.preview import Previews
+
+    class Model(torch.nn.Module):
+        def forward(self, rgb, times, **kwargs):
+            assert not self.training and not torch.is_grad_enabled()
+            return {
+                "mask_logits": torch.ones(1, 1, 1, 64, 128),
+                "visibility_logits": torch.ones(1, 1, 1),
+            }, None
+
+    model = Model()
+    model.backbone = torch.nn.Identity().eval()
+    cfg = RunConfig()
+    cfg.data.source = "entityseg"
+    sample = {
+        "rgb": torch.zeros(1, 3, 64, 128),
+        "frame_timestamps_sec": torch.zeros(1),
+        "annotations": {
+            "mask_available": torch.tensor([True]),
+            "instance_map": torch.ones(1, 64, 128, dtype=torch.int32),
+            "action_segments": None,
+        },
+    }
+    loader = SimpleNamespace(dataset=[sample])
+    previews = Previews(
+        tmp_path, {"entity": loader}, {"entity": cfg}, torch.device("cpu"), cfg.evaluation
+    )
+    previews.save(model, 1, 20)
+    root = tmp_path / "previews"
+    image = cv2.imread(str(root / "entity_latest.jpg"))
+    assert image.shape == (102, 384, 3)
+    assert image[70, 300].max() > 50
+    assert (root / "entity_e001_b000020.jpg").is_file()
+    assert model.training and not model.backbone.training

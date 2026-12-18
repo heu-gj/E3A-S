@@ -154,6 +154,7 @@ class TrainingConfig:
     epochs: int = 1
     log_every: int = 0
     save_every: int = 0
+    preview_every: int = 0
     require_visor_masks: bool = False
     learning_rate: float = 1e-4
     weight_decay: float = 0.01

@@ -23,7 +23,8 @@ from .experiments import (
     resolve_model_config,
 )
 from .models import E3A
-from .progress import Progress
+from .preview import Previews
+from .progress import Progress, validation_table
 from .training.backbone import configure_backbone
 from .training.loop import EpochResult, parallel_loss, train_epoch
 from .training.sources import SourceBatches, TrainingSource
@@ -182,6 +183,8 @@ def train(
 ) -> TrainingResult:
     """Optimize a single E3A over source-aware batches and save full architecture metadata."""
     settings = config.training
+    if settings.preview_every < 0:
+        raise ValueError("training.preview_every must be nonnegative")
     if settings.save_every < 0:
         raise ValueError("training.save_every must be nonnegative")
     if settings.log_every < 0:
@@ -351,6 +354,12 @@ def train(
     validations = {}
     parallel = None
 
+    previews = (
+        Previews(output_dir, val_loaders, configs, device, config.evaluation)
+        if settings.preview_every and rank() == 0
+        else None
+    )
+
     def make_state(finished):
         state = {
             "model": model.state_dict(),
@@ -396,7 +405,7 @@ def train(
                 torch.save(state, pending)
             step = partial["steps"] if partial else result.optimizer_steps
             print(
-                f"Saved {last_path} epoch={epoch} step={step} resume={phase}",
+                f"\nSaved {last_path} epoch={epoch} step={step} resume={phase}",
                 flush=True,
             )
         if world_size() > 1:
@@ -449,6 +458,7 @@ def train(
                 parallel=parallel,
                 progress=progress,
                 snapshot=snapshot,
+                previews=previews,
                 partial=partial,
             )
             if val_loaders:
@@ -494,6 +504,8 @@ def train(
             )
             for name, loader in val_loaders.items()
         }
+        if rank() == 0 and settings.log_every and validations:
+            validation_table(validations)
         validation = validations.get(primary)
         score = (
             _primary_score(validation, configs[primary], targets[primary]) if validation else None

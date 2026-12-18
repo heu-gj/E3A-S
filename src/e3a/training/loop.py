@@ -51,6 +51,7 @@ def train_epoch(
     parallel: DistributedDataParallel | None = None,
     progress=None,
     snapshot=None,
+    previews=None,
     partial=None,
 ) -> EpochResult:
     model.train()
@@ -142,6 +143,13 @@ def train_epoch(
                     "source_loss_counts": source_loss_counts,
                 }
             )
+
+        if (
+            previews
+            and progress
+            and (done == 20 or done % config.preview_every == 0 or done == progress.total)
+        ):
+            previews.save(model, progress.epoch, done)
 
     limit = config.max_batches_per_epoch
     if limit is not None:
