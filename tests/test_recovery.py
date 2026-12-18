@@ -142,3 +142,17 @@ def test_fixed_preview(tmp_path):
     assert image[70, 300].max() > 50
     assert (root / "entity_e001_b000020.jpg").is_file()
     assert model.training and not model.backbone.training
+
+
+def test_three_source_epoch_and_resume():
+    from collections import Counter
+
+    sources = {
+        name: TrainingSource(list(range(n)), None, False, False)
+        for name, n in (("epic", 6), ("entity", 12), ("visor", 2))
+    }
+    stream = SourceBatches(sources, {"epic": 2}, epoch_source="epic")
+    batches = list(stream)
+    assert len(stream) == 12
+    assert Counter(key for key, _, _ in batches) == {"epic": 6, "visor": 3, "entity": 3}
+    assert list(stream.from_batch(7)) == batches[7:]

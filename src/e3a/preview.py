@@ -86,7 +86,10 @@ class Previews:
         self.sources = {
             name: (loader.dataset, configs[name].data.source == "epic_visor")
             for name, loader in loaders.items()
-            if configs[name].data.source in ("epic_visor", "entityseg")
+            if configs[name].data.source in ("epic_visor", "entityseg", "visor")
+            and not (
+                configs[name].data.source == "epic_visor" and configs[name].data.epic_separate_visor
+            )
         }
         self.examples = {}
         self.device = device

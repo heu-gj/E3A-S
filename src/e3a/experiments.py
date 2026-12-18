@@ -49,7 +49,7 @@ def data_sources(config: RunConfig) -> dict[str, RunConfig]:
         name: replace(
             config,
             data=replace(data, epic_use_visor_train_only=True)
-            if shares_visor_media and data.source == "epic_visor"
+            if shares_visor_media and data.source == "epic_visor" and not data.epic_separate_visor
             else data,
         )
         for name, data in sources.items()
@@ -137,11 +137,15 @@ def resolve_model_config(
         raise ValueError("Segmentation labels require segmentation.enabled=true.")
     classes = config.model.entity_num_classes
     if any(source.data.visor_auto_categories for source in sources.values()):
-        if len(epic) != 1 or any(
-            s.data.source not in {"epic_visor", "entityseg"} for s in sources.values()
-        ):
-            raise ValueError("Automatic VISOR categories require a single EPIC training source.")
-        classes = max(classes, next(iter(epic.values())).category_count)
+        for name, source in sources.items():
+            if not source.data.visor_auto_categories:
+                continue
+            if source.data.source not in {"epic_visor", "visor"}:
+                raise ValueError("Automatic categories need VISOR training annotations.")
+            dataset = loaders[name].dataset if loaders is not None else epic.get(name)
+            if dataset is None:
+                dataset = build_dataset(source, "train")
+            classes = max(classes, dataset.category_count)
         if not 1 <= classes <= 4096:
             raise ValueError(f"Check VISOR class IDs: inferred {classes} categories.")
     architecture = replace(

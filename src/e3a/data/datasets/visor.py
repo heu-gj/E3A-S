@@ -264,6 +264,11 @@ class VISORDataset(Dataset):
             and (split != "train" or not config.epic_use_visor_train_only)
         ):
             media_splits = ("train", "val")
+        separate = config.epic_separate_visor
+        if separate and epic_protocol:
+            media_splits = ("train",) if split == "train" and config.epic_verified_frames else ()
+            if not self.dense_rgb or config.epic_weak_grounding or config.target_annotations:
+                raise ValueError("Separate VISOR needs EPIC RGB without unverified target links.")
         video_files = {}
         if root is None:
             media_splits = ()
@@ -286,9 +291,22 @@ class VISORDataset(Dataset):
         fps = {row["video_id"]: float(row["fps"]) for row in _csv(epic / "EPIC_100_video_info.csv")}
         mapping = (
             json.loads((root / "frame_mapping.json").read_text(encoding="utf-8"))
-            if epic_protocol and root is not None
+            if epic_protocol and root is not None and not separate
             else {}
         )
+        if separate and epic_protocol and split == "train" and config.epic_verified_frames:
+            approved = json.loads(Path(config.epic_verified_frames).expanduser().read_text())
+            mapping = {}
+            for vid, pairs in approved.items():
+                known = {f.name for f in video_files.get(vid, (None, []))[1]}
+                if (
+                    not isinstance(pairs, dict)
+                    or set(pairs) - known
+                    or any(type(i) is not int or i < 1 for i in pairs.values())
+                    or len(set(pairs.values())) != len(pairs)
+                ):
+                    raise ValueError(f"Invalid verified JPEG to one-based MP4 mapping for {vid}")
+                mapping[vid] = {name: f"frame_{number:010}.jpg" for name, number in pairs.items()}
         actions = defaultdict(list)
         if epic_protocol:
             if not all(
@@ -335,7 +353,15 @@ class VISORDataset(Dataset):
             )
         else:
             selected = sequence_ids or list(video_files)
-            if config.hold_out_epic_eval and split != "test":
+            if separate and split in ("train", "val"):
+                own = "train" if split == "train" else "validation"
+                allowed = {r["video_id"] for r in _csv(epic / f"EPIC_100_{own}.csv")}
+                for other in {"train", "validation", "test_timestamps"} - {own}:
+                    allowed.difference_update(
+                        r["video_id"] for r in _csv(epic / f"EPIC_100_{other}.csv")
+                    )
+                selected = sorted(set(selected) & allowed)
+            elif config.hold_out_epic_eval and split != "test":
                 held_out = {
                     row["video_id"]
                     for csv_split in ("validation", "test_timestamps")
@@ -432,6 +458,12 @@ class VISORDataset(Dataset):
                 else {}
             )
             for frames, event, uid, protocol_cutoff in windows:
+                if (
+                    separate
+                    and not epic_protocol
+                    and not all(objects.get(f.path.name) for f in frames)
+                ):
+                    continue
                 window = _Observation(video, objects, frames, event, uid, protocol_cutoff)
                 if uid in links or names.get(uid):
                     grounding = resolve_grounding(window, links.get(uid), names.get(uid))
@@ -454,6 +486,8 @@ class VISORDataset(Dataset):
             windows=len(self.windows),
             usable_videos=len({w.video for w in self.windows}),
         )
+        if separate and not epic_protocol:
+            self.coverage["annotated_frame_occurrences"] = sum(len(w.frames) for w in self.windows)
         if epic_protocol:
             self.coverage.update(_epic_coverage(self.windows))
             if self.grounded:

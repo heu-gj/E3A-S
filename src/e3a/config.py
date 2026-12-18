@@ -21,6 +21,8 @@ class DataConfig:
     include_depth: bool = False
     target_annotations: Path | None = None
     epic_annotations: Path | None = None
+    epic_separate_visor: bool = False
+    epic_verified_frames: str | None = None
     epic_skip_bad_rgb: bool = False
     epic_gap_sec: float = 1.0
     epic_lookback_sec: float = 5.0
@@ -145,6 +147,7 @@ class EntityLossConfig:
     box_giou: float = 2.0
     visibility: float = 1.0
     contact: float = 1.0
+    entity_no_object: float = 0.0
     duplicate: float = 0.0
     entity_category: float = 1.0
 
@@ -155,6 +158,7 @@ class TrainingConfig:
     log_every: int = 0
     save_every: int = 0
     preview_every: int = 0
+    epoch_source: str | None = None
     require_visor_masks: bool = False
     learning_rate: float = 1e-4
     weight_decay: float = 0.01

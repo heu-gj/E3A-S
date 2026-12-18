@@ -53,6 +53,8 @@ def _merge(target, values):
 @torch.inference_mode(False)
 def merge_metrics(*stats, **totals):
     """Sum raw counters before computing ratios, including classes absent on some ranks."""
+    if world_size() == 1:
+        return totals
     collected = [None] * world_size()
     dist.all_gather_object(collected, ([vars(stat) for stat in stats], totals))
     for i, (others, extra) in enumerate(collected):

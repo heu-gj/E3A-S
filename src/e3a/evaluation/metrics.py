@@ -56,6 +56,9 @@ def _inner_edge(masks: Tensor, valid: Tensor) -> Tensor:
 
 @dataclass
 class EntityMetrics:
+    scored_frames: int = 0
+    predicted_slots: int = 0
+    extra_matches: int = 0
     visible_targets: int = 0
     mask_matches: int = 0
     box_matches: int = 0
@@ -83,10 +86,14 @@ class EntityMetrics:
             edges = _inner_edge(truth, valid)
             self.edge_targets += int(edges.flatten(1).any(1).sum())
             predicted = masks[frame, detected[frame]]
+            self.scored_frames += 1
+            self.predicted_slots += len(predicted)
             if not len(predicted):
                 continue
             overlap = mask_iou(predicted, truth, valid)
-            self.mask_matches += _count_matches(overlap, threshold)
+            matches = _count_matches(overlap, threshold)
+            self.mask_matches += matches
+            self.extra_matches += int((overlap >= threshold).any(1).sum()) - matches
             # One assignment for both size strata. Missed instances contribute zero.
             priority = (overlap >= 0.75).float() * (1 + min(overlap.shape)) + overlap
             rows, cols = linear_sum_assignment(-priority.cpu().numpy())
@@ -106,6 +113,15 @@ class EntityMetrics:
     def compute(self) -> dict[str, int | float | None]:
         count = self.visible_targets
         return {
+            "active_queries_per_labeled_frame": self.predicted_slots / self.scored_frames
+            if self.scored_frames
+            else None,
+            "annotated_mask_precision": self.mask_matches / self.predicted_slots
+            if self.predicted_slots
+            else None,
+            "duplicate_rate": self.extra_matches / self.predicted_slots
+            if self.predicted_slots
+            else None,
             "visible_targets": count,
             "mask_matches": self.mask_matches,
             "mask_recall75": self.mask_hits75 / count if count else None,

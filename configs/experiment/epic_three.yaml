@@ -1,0 +1,37 @@
+# @package _global_
+defaults:
+  - epic_entityseg_detail
+  - _self_
+
+# MP4 supplies historical RGB and actions. Only explicitly checked frame pairs
+# can additionally supply temporal masks. Never insert a JPEG into the clip.
+data:
+  target_annotations: null
+  epic_weak_grounding: false
+  visor_auto_categories: false
+  epic_separate_visor: true
+  epic_verified_frames: ${oc.env:E3A_VERIFIED_FRAMES,null}
+
+sources:
+  visor:
+    source: visor
+    root: ${data.root}
+    epic_annotations: ${data.epic_annotations}
+    frames_per_window: 1
+    frame_stride: 1
+    window_stride: 1
+    image_size: ${data.image_size}
+    hold_out_epic_eval: true
+    epic_separate_visor: true
+    visor_auto_categories: true
+    supervise_actions: false
+
+source_weights:
+  epic: 2
+  visor: 1
+  entity: 1
+training:
+  epoch_source: epic
+  loss:
+    entity_no_object: 0.25
+output_dir: outputs/epic_three

@@ -12,7 +12,8 @@ from .distributed import rank
 
 
 class Progress:
-    def __init__(self, directory, epoch, epochs, phase, total, every, offset=0):
+    def __init__(self, directory, epoch, epochs, phase, total, every, offset=0, sources=()):
+        self.sources = sources
         self.directory = directory
         self.phase = phase
         self.epoch, self.epochs = epoch, epochs
@@ -65,13 +66,17 @@ class Progress:
         train = self.phase == "train"
         prefix = f"{self.epoch}/{self.epochs: <3} {self.phase:<10} {gpu:5.1f}G"
         header = "Epoch Stage      GPU_mem"
+        trio = "visor" in self.sources
         if train and self.width >= 96:
-            header += "    EPIC  Entity      LR"
+            header += "    EPIC  Entity" + ("   VISOR" if trio else "") + "      LR"
 
             def loss(key):
                 return f"{self.latest[key]:7.3f}" if key in self.latest else "      -"
 
-            prefix += f" {loss('epic')} {loss('entity')} {fields.get('lr', 0):7.1g}"
+            prefix += f" {loss('epic')} {loss('entity')}"
+            if trio:
+                prefix += f" {loss('visor')}"
+            prefix += f" {fields.get('lr', 0):7.1g}"
         if train and 78 <= self.width < 96:
             header += "   EPIC Entity"
             prefix += "".join(
@@ -82,7 +87,7 @@ class Progress:
             prefix = f"{self.epoch}/{self.epochs} {self.phase}"
             header = "Epoch Stage"
         suffix = f"{i}/{self.total} {speed:.2f}it/s ETA {duration}"
-        if self.width < 96:
+        if self.width < (110 if trio else 96):
             suffix = f"{i}/{self.total} {duration}"
         width = max(1, min(38, self.width - len(prefix) - len(suffix) - 11))
         bar = ("━" * int(width * ratio)).ljust(width, "─")
@@ -127,6 +132,8 @@ class Progress:
 
 def validation_table(results):
     columns = {
+        "AnnPrec": "annotated_mask_precision",
+        "DupRate": "duplicate_rate",
         "Masks@75": "mask_recall75",
         "Small@75": "small_mask_recall75",
         "EdgeIoU": "inner_edge_iou_2px",

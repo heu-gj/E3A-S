@@ -405,10 +405,11 @@ def test_target_recall_uses_marginals_and_excludes_weak_links():
     assert metrics["future_joint_accuracy"] == 1
 
 
-def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch):
-    from e3a.data.datasets.entityseg import GROUPS, EntitySegDataset, build_index, sources
+@pytest.mark.parametrize("three", [False, True])
+def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch, three):
     from pycocotools import mask as coco
 
+    from e3a.data.datasets.entityseg import GROUPS, EntitySegDataset, build_index, sources
     from e3a.runner import train
 
     monkeypatch.setenv("ENTITYSEG_ROOT", str(tmp_path))
@@ -455,10 +456,34 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
     assert ann["instance_map"][0, 0, 0] == 1 and not ann["pixel_valid"][0, 0, 16:48].any()
     assert "semantic_map" not in ann
     (tmp_path / "EPIC_100_validation.csv").write_text((tmp_path / "EPIC_100_train.csv").read_text())
+    if three:
+        import shutil
+
+        ann = tmp_path / "EPIC_100_train.csv"
+        row = ann.read_text().splitlines()[1]
+        ann.write_text(ann.read_text() + row.replace("clip", "two") + "\n")
+        (tmp_path / "EPIC_100_validation.csv").write_text(
+            ann.read_text().replace("P01_01", "P01_02")
+        )
+        (tmp_path / "EPIC_100_test_timestamps.csv").write_text("video_id\nP03_01\n")
+        (tmp_path / "EPIC_100_video_info.csv").write_text("video_id,fps\nP01_01,4\nP01_02,4\n")
+        (tmp_path / "frame_mapping.json").unlink()
+        video = tmp_path / "P01/videos"
+        shutil.copy(video / "P01_01.MP4", video / "P01_02.MP4")
+        sparse = tmp_path / "GroundTruth-SparseAnnotations"
+        jpg = next(sparse.rglob("*.jpg"))
+        js = next(sparse.rglob("*.json"))
+        for split in ("train", "val"):
+            d = sparse / "rgb_frames" / split / "P01"
+            d.mkdir(parents=True, exist_ok=True)
+            shutil.copy(jpg, d / jpg.name.replace("P01_01", "P01_02"))
+            folder = sparse / "annotations" / split
+            folder.mkdir(exist_ok=True)
+            (folder / "P01_02.json").write_text(js.read_text().replace("P01_01", "P01_02"))
     cfg = load_config(
         ROOT / "configs",
         overrides=[
-            "experiment=epic_entityseg",
+            "experiment=epic_three" if three else "experiment=epic_entityseg",
             "device=cpu",
             "data.image_size=[64,64]",
             "model.backbone_embed_dim=64",
@@ -470,15 +495,37 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
             f"output_dir={tmp_path}/out",
         ],
     )
+    if three:
+        from e3a.experiments import data_sources
+
+        cfg.training.max_batches_per_epoch = None
+        cfg.training.preview_every = 4
+        joint = data_sources(cfg)
+        epic = build_dataset(joint["epic"], "train")
+        assert not epic[0]["annotations"]["mask_available"].any()
+        jpgs = build_dataset(joint["visor"], "train")
+        assert len(jpgs) == 1 and jpgs[0]["sequence_id"] == "P01_01"
+        assert jpgs[0]["rgb"].sum() == 0 and jpgs[0]["annotations"]["mask_available"].all()
+        verified = tmp_path / "approved.json"
+        verified.write_text(json.dumps({"P01_01": {jpg.name: 17}}))
+        joint["epic"].data.epic_verified_frames = str(verified)
+        assert build_dataset(joint["epic"], "train")[0]["annotations"]["mask_available"].sum() == 1
+        joint["epic"].data.epic_verified_frames = None
     cfg.data.epic_weak_grounding = False
     cfg.sources["epic"].epic_weak_grounding = False
     with pytest.warns(UserWarning, match="randomly initialized"):
         result = train(cfg)
-    assert result.optimizer_steps == 2
+    assert result.optimizer_steps == (4 if three else 2)
     counts = result.epochs[0].source_loss_counts
+    if three:
+        assert counts["visor"]["mask_dice"] == 2
+        assert not counts["epic"].get("mask_dice")
+        assert "future_action" not in counts["visor"]
+        assert result.validations["visor"].metrics["windows"] == 1
+        assert (tmp_path / "out/previews/visor_latest.jpg").exists()
     assert counts["entity"]["mask_dice"] == 1
     assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
-    assert counts["epic"]["future_action"] == 1
+    assert counts["epic"]["future_action"] == (2 if three else 1)
     assert result.validations["entity"].metrics["visible_targets"] == 1
 
 
@@ -719,3 +766,33 @@ def test_visor_alignment_search(unified_clip, tmp_path):
     assert report["best_offset"] == -2
     assert report["input_mae"] > report["best_mae"]
     assert (tmp_path / "P01_01_w0_f8.png").is_file()
+
+
+def test_entity_no_object_respects_unknown_pixels_and_hands():
+    ids = torch.tensor([[[[1, 1], [0, -1]]]])
+    ann = {
+        "instance_map": ids,
+        "pixel_valid": ids >= 0,
+        "mask_available": torch.tensor([[True]]),
+        "frame_local_instances": torch.tensor([True]),
+        "object_slots_only": torch.tensor([True]),
+    }
+    vis = torch.zeros(1, 1, 6, requires_grad=True)
+    masks = torch.full((1, 1, 6, 2, 2), -5.0)
+    masks[0, 0, 2, 0, :] = 5.0
+    masks[0, 0, 4, 1, 1] = 5.0
+    masks[0, 0, 5, 0, 0] = 5.0
+    pred = {
+        "hand_visible": vis[:, :, :2] > 0,
+        "visibility_logits": vis,
+        "mask_logits": masks,
+        "boxes_cxcywh": torch.full((1, 1, 6, 4), 0.5),
+    }
+    cfg = EntityLossConfig(entity_no_object=0.25)
+    loss = compute_entity_loss(pred, ann, cfg)
+    assert loss.future_counts["entity_no_object"] == 2
+    loss.total.backward()
+    assert vis.grad[0, 0, 2] < 0 and vis.grad[0, 0, 3] > 0 and vis.grad[0, 0, 5] > 0
+    assert vis.grad[0, 0, [0, 1, 4]].count_nonzero() == 0
+    del ann["object_slots_only"]
+    assert "entity_no_object" not in compute_entity_loss(pred, ann, cfg).future_counts

@@ -7,7 +7,7 @@ export NPROC_PER_NODE="${NPROC_PER_NODE:-2}"
 export VGGT_OMEGA_CHECKPOINT="${VGGT_OMEGA_CHECKPOINT:-$PWD/pretrained/vggt_omega_1b_512.pt}"
 export ENTITYSEG_ROOT="${ENTITYSEG_ROOT:-/data2/gaojia/datasets/EntitySeg}"
 export OPENCV_FFMPEG_READ_ATTEMPTS="${OPENCV_FFMPEG_READ_ATTEMPTS:-65536}"
-export E3A_BLOCK_MOMENTS=1 PYTHONUNBUFFERED=1 E3A_EXPERIMENT=epic_entityseg_detail
+export E3A_BLOCK_MOMENTS=1 PYTHONUNBUFFERED=1 E3A_EXPERIMENT="${E3A_EXPERIMENT:-epic_entityseg_detail}"
 batch="${E3A_BATCH:-2}"
 [[ "$batch" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid per-GPU batch size" >&2; exit 1; }
 suffix=""

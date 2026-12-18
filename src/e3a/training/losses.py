@@ -94,7 +94,7 @@ def compute_entity_loss(
     sums = {
         field.name: zero
         for field in fields(weights)
-        if field.name not in {"contact", "entity_category", "duplicate"}
+        if field.name not in {"contact", "entity_category", "duplicate", "entity_no_object"}
     }
     matched_count = visibility_count = 0
     future_sums: dict[str, Tensor] = {}
@@ -281,6 +281,25 @@ def compute_entity_loss(
         if "exhaustive_objects" in annotations:
             complete = annotations["exhaustive_objects"][index].to(visibility.device)
             known[:, num_hands:] |= (targets.available & complete)[:, None]
+        # Single-image EntitySeg only. A prediction on unknown content may be
+        # real. Penalize empty predictions and redundant slots on annotated objects.
+        object_only = annotations.get("object_slots_only")
+        if weights.entity_no_object and object_only is not None and bool(object_only[index]):
+            for t in targets.visible.any(dim=1).nonzero(as_tuple=True)[0].tolist():
+                free = (~known[t, num_hands:]).nonzero(as_tuple=True)[0] + num_hands
+                if not free.numel():
+                    continue
+                with torch.no_grad():
+                    pred = clip["mask_logits"][t, free] > 0
+                    support = targets.masks[t].any(0)
+                    area = pred.sum((-2, -1))
+                    safe = (pred & support).sum((-2, -1)) * 5 >= area * 4
+                if safe.any():
+                    key = "entity_no_object"
+                    future_sums[key] = (
+                        future_sums.get(key, zero) + F.softplus(visibility[t, free[safe]]).sum()
+                    )
+                    future_counts[key] = future_counts.get(key, 0) + int(safe.sum())
         if weights.duplicate and frame_local is not None and bool(frame_local[index]):
             for t in targets.available.nonzero(as_tuple=True)[0].tolist():
                 # Only penalize unmatched queries explaining an already matched object.
@@ -364,7 +383,7 @@ def compute_entity_loss(
             total = total + components[name] * getattr(
                 future_config, name.removeprefix("future_") + "_weight"
             )
-        elif name in {"contact", "entity_category", "duplicate"}:
+        elif name in {"contact", "entity_category", "duplicate", "entity_no_object"}:
             total = total + getattr(weights, name) * components[name]
     return EntityLoss(
         total,

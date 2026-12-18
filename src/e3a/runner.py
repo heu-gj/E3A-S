@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import warnings
@@ -73,6 +74,10 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
         for name, source in sources.items()
     }
     for source in source_data.values():
+        if source.get("epic_verified_frames"):
+            source["verified_sha256"] = hashlib.sha256(
+                Path(source["epic_verified_frames"]).expanduser().read_bytes()
+            ).hexdigest()
         for key in (
             "root",
             "target_annotations",
@@ -83,6 +88,7 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
             if source[key] is not None:
                 source[key] = os.fspath(source[key])
     return {
+        "epoch_source": settings.epoch_source,
         "world_size": world_size(),
         "freeze_backbone": settings.freeze_backbone,
         "backbone_warmup_epochs": settings.backbone_warmup_epochs,
@@ -110,6 +116,8 @@ def _comparable_contract(contract):
     sources = {}
     for name, source in contract.get("source_data", {}).items():
         source = {
+            "epic_separate_visor": False,
+            "epic_verified_frames": None,
             "epic_skip_bad_rgb": False,
             "epic_weak_grounding": False,
             "visor_auto_categories": False,
@@ -128,7 +136,7 @@ def _comparable_contract(contract):
             if mapping.is_file():
                 source = {**source, "root": str(mapping.resolve().parent)}
         sources[name] = source
-    comparable = {"world_size": 1, **contract, "source_data": sources}
+    comparable = {"world_size": 1, "epoch_source": None, **contract, "source_data": sources}
     if "optimization_protocol" in contract:
         comparable["optimization_protocol"] = {
             "segmentation": asdict(ActionSegmentationConfig()),
@@ -136,6 +144,7 @@ def _comparable_contract(contract):
         }
         if "loss" in contract["optimization_protocol"]:
             comparable["optimization_protocol"]["loss"] = {
+                "entity_no_object": 0.0,
                 "duplicate": 0.0,
                 "mask_boundary": 0.0,
                 "entity_category": 1.0,
@@ -205,7 +214,7 @@ def train(
     }
     architecture, namespaces = resolve_model_config(config, configs, train_loaders)
     if settings.require_visor_masks and not any(
-        source.data.source == "epic_visor"
+        source.data.source in {"epic_visor", "visor"}
         and getattr(train_loaders[name].dataset, "coverage", {}).get(
             "annotated_frame_occurrences", 0
         )
@@ -303,7 +312,7 @@ def train(
         )
         for name, source in configs.items()
     }
-    train_batches = SourceBatches(training_sources, config.source_weights)
+    train_batches = SourceBatches(training_sources, config.source_weights, settings.epoch_source)
 
     output_dir = Path(config.output_dir).expanduser()
     last_path, best_path = output_dir / "last.pt", output_dir / "best.pt"
@@ -445,6 +454,7 @@ def train(
                 total,
                 settings.log_every,
                 offset,
+                sources=tuple(configs),
             )
             result = train_epoch(
                 model,
@@ -467,7 +477,7 @@ def train(
         if settings.require_visor_masks and not any(
             counts.get("mask_dice") or counts.get("mask_bce")
             for name, counts in result.source_loss_counts.items()
-            if configs[name].data.source == "epic_visor"
+            if configs[name].data.source in {"epic_visor", "visor"}
         ):
             raise ValueError(
                 "No supervised mask matches in this epoch. Check VISOR alignment or increase "

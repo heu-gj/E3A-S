@@ -16,7 +16,9 @@ class TrainingSource:
 class SourceBatches:
     """Yield one homogeneous batch at a time with a deterministic weighted schedule."""
 
-    def __init__(self, sources: dict[str, TrainingSource], weights: dict[str, int]) -> None:
+    def __init__(
+        self, sources: dict[str, TrainingSource], weights: dict[str, int], epoch_source=None
+    ) -> None:
         self.sources = sources
         if set(weights).difference(sources):
             raise ValueError("source_weights contains unknown training sources.")
@@ -27,6 +29,21 @@ class SourceBatches:
         if not all(lengths):
             raise ValueError("Each training source must contain a batch.")
         self.batches = sum(lengths)
+        if epoch_source is not None:
+            if epoch_source not in sources:
+                raise ValueError("Unknown epoch_source")
+            # Count the schedule through the last batch of the anchor dataset.
+            goal = len(sources[epoch_source].loader)
+            cycles, rest = divmod(goal, self.weights[epoch_source])
+            self.batches = cycles * sum(self.weights.values())
+            credit = dict.fromkeys(sources, 0)
+            while rest:
+                for name in credit:
+                    credit[name] += self.weights[name]
+                name = max(credit, key=credit.get)
+                credit[name] -= sum(self.weights.values())
+                self.batches += 1
+                rest -= int(name == epoch_source)
 
     def __len__(self) -> int:
         return self.batches
