@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Start or continue the two-GPU EPIC/VISOR + EntitySeg experiment.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+export NPROC_PER_NODE="${NPROC_PER_NODE:-2}"
+export VGGT_OMEGA_CHECKPOINT="${VGGT_OMEGA_CHECKPOINT:-$PWD/pretrained/vggt_omega_1b_512.pt}"
+export ENTITYSEG_ROOT="${ENTITYSEG_ROOT:-/data2/gaojia/datasets/EntitySeg}"
+export OPENCV_FFMPEG_READ_ATTEMPTS="${OPENCV_FFMPEG_READ_ATTEMPTS:-65536}"
+export E3A_BLOCK_MOMENTS=1 PYTHONUNBUFFERED=1 E3A_EXPERIMENT=epic_entityseg_detail
+output="${E3A_OUTPUT:-outputs/epic_entityseg_detail_recovery}"
+mkdir -p "$output"
+exec 9>"$output/.train.lock"
+flock -n 9 || { echo "Training already active in $output" >&2; exit 1; }
+resume=()
+if [[ -s "$output/last.pt" ]]; then
+    echo "Resuming $output/last.pt"
+    resume=(--checkpoint "$output/last.pt")
+fi
+bash tools/train_epic_visor.sh "output_dir=$output" \
+    loader.batch_size=2 loader.num_workers=2 training.epochs=10 \
+    training.learning_rate=0.0001 training.weight_decay=0.01 \
+    training.freeze_backbone=true training.max_grad_norm=1.0 \
+    training.log_every=20 training.save_every=500 data.epic_skip_bad_rgb=true \
+    "${resume[@]}" "$@" 2>&1 | tee -a "$output/train.log"

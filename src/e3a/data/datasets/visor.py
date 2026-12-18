@@ -63,7 +63,12 @@ def _epic_windows(rows, frames, count, stride, gap, lookback):
         begin = stop - 1 - (count - 1) * stride
         if begin < 0 or times[begin] < start - gap - lookback:
             continue
-        yield frames[begin:stop:stride], _epic_event(row, start), row["narration_id"], start - gap
+        yield (
+            frames[begin:stop:stride],
+            _epic_event(row, start),
+            row["narration_id"],
+            start - gap,
+        )
 
 
 def _labels(objects: list[dict], size: tuple[int, int], source: tuple[int, int]):
@@ -84,7 +89,11 @@ def _labels(objects: list[dict], size: tuple[int, int], source: tuple[int, int])
 
 
 def _hand_ids(
-    objects: list[dict], offset: int, exhaustive: bool, *, ignore: list[int] | None = None
+    objects: list[dict],
+    offset: int,
+    exhaustive: bool,
+    *,
+    ignore: list[int] | None = None,
 ) -> list[int]:
     """Per side: positive frame-local ID, confirmed absent (0), or unknown (-1)."""
     hands = [[], []]
@@ -244,6 +253,7 @@ class VISORDataset(Dataset):
             )
         root = Path(config.root).expanduser() if config.root is not None else None
         epic_protocol = config.source == "epic_visor"
+        self.skip_bad_rgb = epic_protocol and split in ("train", "val") and config.epic_skip_bad_rgb
         self.dense_rgb = config.epic_rgb_root is not None
         self.separate_hands = separate_hands
         self.exhaustive_hands = config.visor_exhaustive_hands
@@ -309,7 +319,9 @@ class VISORDataset(Dataset):
                         raise ValueError("Set VISOR root for joint EPIC/VISOR training.")
                     available.intersection_update(video_files)
                 self.coverage.update(
-                    rgb_videos=len(rgb_folders), insufficient_history=0, missing_rgb_windows=0
+                    rgb_videos=len(rgb_folders),
+                    insufficient_history=0,
+                    missing_rgb_windows=0,
                 )
             selected = sequence_ids or sorted(available)
             if missing := set(selected) - actions.keys():
@@ -364,7 +376,12 @@ class VISORDataset(Dataset):
             )
             if self.dense_rgb:
                 windows = _epic_rgb_windows(
-                    actions[video], rgb_folders[video], rate, config, images, self.coverage
+                    actions[video],
+                    rgb_folders[video],
+                    rate,
+                    config,
+                    images,
+                    self.coverage,
                 )
             else:
                 frames = [
@@ -383,7 +400,12 @@ class VISORDataset(Dataset):
                 else:
                     span = (config.frames_per_window - 1) * config.frame_stride + 1
                     windows = (
-                        (frames[start : start + span : config.frame_stride], None, "", None)
+                        (
+                            frames[start : start + span : config.frame_stride],
+                            None,
+                            "",
+                            None,
+                        )
                         for start in range(0, len(frames) - span + 1, config.window_stride)
                     )
             windows = list(windows)
@@ -429,7 +451,8 @@ class VISORDataset(Dataset):
                 f"No usable {config.source} {split} windows. Check RGB and annotation coverage."
             )
         self.coverage.update(
-            windows=len(self.windows), usable_videos=len({w.video for w in self.windows})
+            windows=len(self.windows),
+            usable_videos=len({w.video for w in self.windows}),
         )
         if epic_protocol:
             self.coverage.update(_epic_coverage(self.windows))
@@ -457,11 +480,26 @@ class VISORDataset(Dataset):
         decoded = None
         if media.suffix.lower() == ".mp4":
             # The official index starts at one, OpenCV video positions at zero.
-            decoded, layout = read_frames_with_layout(
-                media,
-                [frame.index - 1 for frame in window.frames],
-                self.image_size,
-            )
+            indices = [frame.index - 1 for frame in window.frames]
+            try:
+                decoded, layout = read_frames_with_layout(media, indices, self.image_size)
+            except (OSError, cv2.error):
+                # Reopen and start earlier in case the original seek landed on a bad GOP.
+                try:
+                    decoded, layout = read_frames_with_layout(
+                        media, indices, self.image_size, preroll=120
+                    )
+                except (OSError, cv2.error) as exc:
+                    if not self.skip_bad_rgb or not media.is_file():
+                        raise
+                    return {
+                        "_decode_error": {
+                            "video": str(media),
+                            "sample": window.narration_id,
+                            "frames": indices,
+                            "error": str(exc),
+                        }
+                    }
         for position, frame in enumerate(window.frames):
             if decoded is None:
                 image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
@@ -542,5 +580,8 @@ class VISORDataset(Dataset):
                 exhaustive_objects=exhaustive,
             )
         if window.protocol_cutoff is not None:
-            sample.update(sample_id=window.narration_id, protocol_cutoff_sec=window.protocol_cutoff)
+            sample.update(
+                sample_id=window.narration_id,
+                protocol_cutoff_sec=window.protocol_cutoff,
+            )
         return sample

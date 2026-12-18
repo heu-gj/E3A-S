@@ -9,7 +9,12 @@ from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-from ..config import ActionSegmentationConfig, AnticipationConfig, MemoryConfig, TrainingConfig
+from ..config import (
+    ActionSegmentationConfig,
+    AnticipationConfig,
+    MemoryConfig,
+    TrainingConfig,
+)
 from ..data.action_segmentation import segmentation_targets
 from ..data.anticipation import AnticipationTargets
 from ..distributed import rank, world_size
@@ -44,6 +49,9 @@ def train_epoch(
     registered_depth: bool | None = None,
     segmentation_config: ActionSegmentationConfig | None = None,
     parallel: DistributedDataParallel | None = None,
+    progress=None,
+    snapshot=None,
+    partial=None,
 ) -> EpochResult:
     model.train()
     if parallel is None and world_size() > 1:
@@ -96,7 +104,19 @@ def train_epoch(
     source_steps: dict[str, int] = {}
     source_loss_counts: dict[str, dict[str, int]] = {}
     if isinstance(loader, SourceBatches):
-        batches = iter(loader)
+        if partial:
+            sums, counts, steps, skipped, source_steps, source_loss_counts = (
+                partial[key]
+                for key in (
+                    "sums",
+                    "counts",
+                    "steps",
+                    "skipped",
+                    "source_steps",
+                    "source_loss_counts",
+                )
+            )
+        batches = loader.from_batch(steps + skipped)
     else:
         source = TrainingSource(
             loader,
@@ -106,16 +126,51 @@ def train_epoch(
             "action_segmentation" in weights,
         )
         batches = (("default", source, batch) for batch in loader)
-    for source_name, source, batch in islice(batches, config.max_batches_per_epoch):
+
+    def report():
+        done = steps + skipped
+        if progress:
+            progress.update(done, step=steps, skipped=skipped, lr=optimizer.param_groups[0]["lr"])
+        if snapshot and config.save_every and done % config.save_every == 0 and done < len(loader):
+            snapshot(
+                {
+                    "sums": sums,
+                    "counts": counts,
+                    "steps": steps,
+                    "skipped": skipped,
+                    "source_steps": source_steps,
+                    "source_loss_counts": source_loss_counts,
+                }
+            )
+
+    limit = config.max_batches_per_epoch
+    if limit is not None:
+        limit = max(0, limit - steps - skipped)
+    for source_name, source, batch in islice(batches, limit):
+        if progress:
+            batch = progress.filter(batch)
         optimizer.zero_grad(set_to_none=True)
         if parallel is not None:
             parallel.module.anchor.grad = None
             objective, batch_sums, batch_counts = parallel(
-                batch, source, config, device, weights, anticipation_config, memory_config
+                batch,
+                source,
+                config,
+                device,
+                weights,
+                anticipation_config,
+                memory_config,
             )
         else:
             batch_sums, batch_counts = _batch_losses(
-                model, batch, source, config, device, weights, anticipation_config, memory_config
+                model,
+                batch,
+                source,
+                config,
+                device,
+                weights,
+                anticipation_config,
+                memory_config,
             )
             objective = sum(
                 weights[name] * value / batch_counts[name] for name, value in batch_sums.items()
@@ -124,6 +179,7 @@ def train_epoch(
             if parallel is not None:
                 objective.backward()  # Finish the reducer even on a wholly unlabeled step.
             skipped += 1
+            report()
             continue
         if parallel is None and not torch.isfinite(objective):
             raise FloatingPointError("Non-finite entity loss. Optimizer step skipped.")
@@ -132,12 +188,17 @@ def train_epoch(
         nn.utils.clip_grad_norm_(optimized_parameters, max_norm, error_if_nonfinite=True)
         optimizer.step()
         steps += 1
-        if config.log_every and steps % config.log_every == 0 and rank() == 0:
+        if progress:
+            progress.latest[source_name] = sum(
+                weights[k] * v.detach().item() / batch_counts[k] for k, v in batch_sums.items()
+            )
+        elif config.log_every and steps % config.log_every == 0 and rank() == 0:
             total = sum(
                 weights[k] * float(v.detach()) / batch_counts[k] for k, v in batch_sums.items()
             )
             print(
-                f"step={steps} source={source_name} loss={total:.5f} skipped={skipped}", flush=True
+                f"step={steps} source={source_name} loss={total:.5f} skipped={skipped}",
+                flush=True,
             )
         source_steps[source_name] = source_steps.get(source_name, 0) + 1
         source_counts = source_loss_counts.setdefault(source_name, {})
@@ -145,6 +206,8 @@ def train_epoch(
             counts[name] = counts.get(name, 0) + batch_counts[name]
             source_counts[name] = source_counts.get(name, 0) + batch_counts[name]
             sums[name] = sums.get(name, 0.0) + value.detach().item()
+
+        report()
 
     if not steps:
         raise ValueError("The training epoch has no batch with valid supervision.")
@@ -264,7 +327,14 @@ class _DistributedLoss(nn.Module):
 
     def forward(self, batch, source, config, device, weights, anticipation_config, memory_config):
         sums, counts = _batch_losses(
-            self.model, batch, source, config, device, weights, anticipation_config, memory_config
+            self.model,
+            batch,
+            source,
+            config,
+            device,
+            weights,
+            anticipation_config,
+            memory_config,
         )
         names = sorted(weights)
         # All ranks use identical collective sizes, even if only one has hand or mask labels.

@@ -50,7 +50,11 @@ class Letterbox:
         rows, cols = self.region
         h, w = self.content
         affine = np.array(
-            [[w / self.source[1], 0, cols.start], [0, h / self.source[0], rows.start], [0, 0, 1]],
+            [
+                [w / self.source[1], 0, cols.start],
+                [0, h / self.source[0], rows.start],
+                [0, 0, 1],
+            ],
             dtype=matrix.dtype,
         )
         return affine @ matrix
@@ -73,13 +77,22 @@ def video_info(path: Path) -> tuple[int, float, tuple[int, int]]:
 
 
 def read_frames(
-    path: Path, indices: Sequence[int], image_size: tuple[int, int], *, depth: bool = False
+    path: Path,
+    indices: Sequence[int],
+    image_size: tuple[int, int],
+    *,
+    depth: bool = False,
 ) -> np.ndarray:
     return read_frames_with_layout(path, indices, image_size, depth=depth)[0]
 
 
 def read_frames_with_layout(
-    path: Path, indices: Sequence[int], image_size: tuple[int, int] | None, *, depth: bool = False
+    path: Path,
+    indices: Sequence[int],
+    image_size: tuple[int, int] | None,
+    *,
+    depth: bool = False,
+    preroll: int = 0,
 ) -> tuple[np.ndarray, Letterbox]:
     capture = cv2.VideoCapture(str(path))
     frames = []
@@ -89,7 +102,7 @@ def read_frames_with_layout(
             raise OSError(f"Could not open video: {path}")
         if depth:
             capture.set(cv2.CAP_PROP_CONVERT_RGB, 0)
-        start = indices[0]
+        start = max(0, indices[0] - preroll)
         requested = indices if isinstance(indices, range) else set(indices)
         if start:
             seek_ok = capture.set(cv2.CAP_PROP_POS_FRAMES, start)

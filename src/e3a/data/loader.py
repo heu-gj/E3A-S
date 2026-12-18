@@ -1,5 +1,6 @@
 from typing import Literal
 
+from torch import Generator
 from torch.utils.data import DataLoader, Dataset
 
 from ..config import RunConfig
@@ -14,7 +15,12 @@ from .windows import EpisodeBatchSampler, PairedWindows, RankBatches
 
 def uses_memory(config: RunConfig) -> bool:
     data = config.data
-    single_window = data.source in {"visor", "epic_visor", "entityseg", "egoexo_correspondence"}
+    single_window = data.source in {
+        "visor",
+        "epic_visor",
+        "entityseg",
+        "egoexo_correspondence",
+    }
     if data.use_memory is True and (single_window or not config.model.memory.enabled):
         raise ValueError("This source or model cannot run persistent memory.")
     return config.model.memory.enabled and not single_window and data.use_memory is not False
@@ -63,7 +69,10 @@ def build_dataset(config: RunConfig, split: str) -> Dataset:
         if data.paired_windows:
             raise ValueError("VISOR manual masks supply frame-level instances for E3A.")
         return VISORDataset(
-            data, split, sequence_ids, separate_hands=bool(config.model.num_hand_queries)
+            data,
+            split,
+            sequence_ids,
+            separate_hands=bool(config.model.num_hand_queries),
         )
     if data.source == "egoexo_correspondence" and data.paired_windows:
         raise ValueError("Synchronized camera views are grouped within one observation window.")
@@ -125,8 +134,13 @@ def build_dataloader(
         if include_short:
             batching = {"batch_sampler": EpisodeBatchSampler(dataset, batch_size, shuffle=shuffle)}
     # Segment metrics require complete recordings. Test export retains dataset order.
-    if config.data.entityseg_buckets or (
-        world_size() > 1 and (shuffle or (split == "val" and not segmentation_supervised(config)))
+    if (
+        (shuffle and config.training.save_every)
+        or config.data.entityseg_buckets
+        or (
+            world_size() > 1
+            and (shuffle or (split == "val" and not segmentation_supervised(config)))
+        )
     ):
         batching = {
             "batch_sampler": RankBatches(
@@ -138,6 +152,9 @@ def build_dataloader(
                 limit=None if shuffle else config.evaluation.max_batches,
             )
         }
+    if shuffle and config.training.save_every:
+        # Reopening a loader on resume must not advance model RNG.
+        batching["generator"] = Generator().manual_seed(config.training.seed)
     # Forking a worker after CUDA/NCCL initialization can deadlock in the decoder.
     if config.loader.num_workers and world_size() > 1:
         batching.update(multiprocessing_context="spawn", persistent_workers=shuffle)

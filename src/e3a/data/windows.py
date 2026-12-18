@@ -29,7 +29,12 @@ class PairedWindows(Dataset):
     """Sample ordered windows from the same recording as one episode."""
 
     def __init__(
-        self, dataset, *, shared_context: bool = False, length: int = 2, include_short: bool = False
+        self,
+        dataset,
+        *,
+        shared_context: bool = False,
+        length: int = 2,
+        include_short: bool = False,
     ) -> None:
         if length < 2:
             raise ValueError("A temporal episode needs at least two windows.")
@@ -117,7 +122,10 @@ class RankBatches:
         self.generator = torch.Generator()
         if getattr(dataset, "bucket_sizes", None) is not None:
             self.batches = GroupedBatchSampler(
-                dataset.bucket_sizes, batch_size, shuffle=train, generator=self.generator
+                dataset.bucket_sizes,
+                batch_size,
+                shuffle=train,
+                generator=self.generator,
             )
         elif episodes:
             self.batches = EpisodeBatchSampler(
@@ -136,6 +144,7 @@ class RankBatches:
             self.total = min(self.total, limit)
 
     def set_epoch(self, epoch):
+        self.skip_once = 0
         self.generator.manual_seed(self.seed + epoch)
 
     def __len__(self):
@@ -143,6 +152,10 @@ class RankBatches:
         return len(range(start, self.total, self.world))
 
     def __iter__(self):
+        skip, self.skip_once = self.skip_once, 0
+        yield from islice(self._rank_batches(), skip, None)
+
+    def _rank_batches(self):
         yield from islice(self.batches, self.rank, self.total, self.world)
         if self.train and self.total % self.world and self.rank >= self.total % self.world:
             yield []

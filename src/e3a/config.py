@@ -21,6 +21,7 @@ class DataConfig:
     include_depth: bool = False
     target_annotations: Path | None = None
     epic_annotations: Path | None = None
+    epic_skip_bad_rgb: bool = False
     epic_gap_sec: float = 1.0
     epic_lookback_sec: float = 5.0
     hold_out_epic_eval: bool = False
@@ -152,6 +153,7 @@ class EntityLossConfig:
 class TrainingConfig:
     epochs: int = 1
     log_every: int = 0
+    save_every: int = 0
     require_visor_masks: bool = False
     learning_rate: float = 1e-4
     weight_decay: float = 0.01

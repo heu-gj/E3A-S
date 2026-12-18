@@ -16,7 +16,13 @@ from ..distributed import merge_metrics
 from ..models.episode import forecast_slot_valid, forward_window, remember_frame_ids
 from .action_segmentation import ActionSegmentationEvaluator
 from .anticipation import AnticipationMetrics, decode_forecasts
-from .metrics import ContactMetrics, CrossViewMetrics, EntityMetrics, HandMetrics, match_track_slots
+from .metrics import (
+    ContactMetrics,
+    CrossViewMetrics,
+    EntityMetrics,
+    HandMetrics,
+    match_track_slots,
+)
 from .predictions import prediction_records, prediction_writer
 
 
@@ -113,6 +119,7 @@ def evaluate(
     anticipation_targets: AnticipationTargets | None = None,
     use_memory: bool | None = None,
     segment_actions: bool = False,
+    progress=None,
 ) -> EvaluationResult:
     model.eval()
     stats = EntityMetrics()
@@ -143,7 +150,10 @@ def evaluate(
     shared_context = getattr(getattr(loader, "dataset", None), "shared_context", False)
     mean_cutoff_lag = 0.0
     with writer as handle:
-        for batch in islice(loader, config.max_batches):
+        stream = islice(loader, config.max_batches)
+        for batch in progress.track(stream) if progress else stream:
+            if isinstance(batch, dict) and "_decode_errors" in batch:
+                raise OSError(str(batch["_decode_errors"]))
             bindings = None
             episode_starts = None
             frame_history = []
@@ -196,7 +206,11 @@ def evaluate(
                 )
             else:
                 outputs, _ = forward_window(
-                    model, batch, device, use_memory=use_memory, segment_actions=segment_actions
+                    model,
+                    batch,
+                    device,
+                    use_memory=use_memory,
+                    segment_actions=segment_actions,
                 )
             if segmentation is not None:
                 segmentation.update(batch, outputs)
@@ -210,7 +224,8 @@ def evaluate(
             if "fine_alignment_valid" in outputs:
                 alignment_attempts += int(
                     outputs.get(
-                        "alignment_attempted", torch.zeros_like(outputs["fine_alignment_valid"])
+                        "alignment_attempted",
+                        torch.zeros_like(outputs["fine_alignment_valid"]),
                     ).sum()
                 )
                 coarse_aligned += int(outputs["coarse_alignment_valid"].sum())
@@ -249,7 +264,11 @@ def evaluate(
                 if "object_slots_only" in batch["annotations"] and "hand_visible" in outputs:
                     detected[index, :, : outputs["hand_visible"].shape[-1]] = False
                 stats.update(
-                    masks[index], boxes[index], detected[index], targets, config.iou_threshold
+                    masks[index],
+                    boxes[index],
+                    detected[index],
+                    targets,
+                    config.iou_threshold,
                 )
                 if "view_indices" in batch:
                     cross_view.update(
@@ -406,6 +425,7 @@ def evaluate(
             else {}
         )
 
+    failures = progress.failed if progress else 0
     if isinstance(getattr(loader, "batch_sampler", None), RankBatches):
         reduced = merge_metrics(
             stats,
@@ -414,6 +434,7 @@ def evaluate(
             hands,
             cross_view,
             windows=windows,
+            decode_failures=failures,
             mean_cutoff_lag=mean_cutoff_lag,
             continuations=continuations,
             continuation_hits=continuation_hits,
@@ -426,6 +447,7 @@ def evaluate(
             alignment_attempts=alignment_attempts,
         )
         windows = reduced["windows"]
+        failures = reduced["decode_failures"]
         mean_cutoff_lag = reduced["mean_cutoff_lag"]
         continuations = reduced["continuations"]
         continuation_hits = reduced["continuation_hits"]
@@ -438,6 +460,14 @@ def evaluate(
         alignment_attempts = reduced["alignment_attempts"]
 
     metrics = {"windows": windows, **stats.compute(), **segmentation_metrics}
+    if failures:
+        if not windows:
+            raise OSError("No decodable validation windows")
+        metrics["excluded_decode_windows"] = failures
+        print(
+            f"WARNING: partial evaluation, {failures} unreadable windows excluded",
+            flush=True,
+        )
     metrics.update(cross_view.compute())
     if getattr(getattr(model, "config", None), "num_hand_queries", 0):
         metrics.update(hands.compute())

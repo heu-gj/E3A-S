@@ -16,8 +16,14 @@ from .data.action_segmentation import segmentation_supervised
 from .data.loader import uses_memory
 from .distributed import rank, world_size
 from .evaluation.loop import EvaluationResult, evaluate
-from .experiments import action_supervised, anticipation_targets, data_sources, resolve_model_config
+from .experiments import (
+    action_supervised,
+    anticipation_targets,
+    data_sources,
+    resolve_model_config,
+)
 from .models import E3A
+from .progress import Progress
 from .training.backbone import configure_backbone
 from .training.loop import EpochResult, parallel_loss, train_epoch
 from .training.sources import SourceBatches, TrainingSource
@@ -103,6 +109,7 @@ def _comparable_contract(contract):
     sources = {}
     for name, source in contract.get("source_data", {}).items():
         source = {
+            "epic_skip_bad_rgb": False,
             "epic_weak_grounding": False,
             "visor_auto_categories": False,
             "visor_exhaustive_hands": False,
@@ -168,10 +175,15 @@ def _primary_score(result, source, targets):
 
 
 def train(
-    config: RunConfig, *, model: E3A | None = None, resume_from: str | Path | None = None
+    config: RunConfig,
+    *,
+    model: E3A | None = None,
+    resume_from: str | Path | None = None,
 ) -> TrainingResult:
     """Optimize a single E3A over source-aware batches and save full architecture metadata."""
     settings = config.training
+    if settings.save_every < 0:
+        raise ValueError("training.save_every must be nonnegative")
     if settings.log_every < 0:
         raise ValueError("training.log_every must be nonnegative.")
     if settings.epochs < 1:
@@ -252,7 +264,8 @@ def train(
             )
         ):
             warnings.warn(
-                "Training will freeze a randomly initialized VGGT-Ω backbone.", stacklevel=2
+                "Training will freeze a randomly initialized VGGT-Ω backbone.",
+                stacklevel=2,
             )
         initial = replace(architecture, backbone_checkpoint=None) if checkpoint else architecture
         model = _initialize_model(initial, settings.seed)
@@ -294,10 +307,14 @@ def train(
     completed = optimizer_steps = 0
     best_score = best_checkpoint = None
     log: list[dict] = []
+    pending_epoch = None
     if checkpoint is not None:
         optimizer.load_state_dict(checkpoint["optimizer"])
         completed, optimizer_steps = checkpoint["epoch"], checkpoint["optimizer_steps"]
         log = checkpoint["history"]
+        pending_epoch = checkpoint.get("pending_epoch")
+        if pending_epoch and pending_epoch["phase"] == "train" and not settings.save_every:
+            raise ValueError("Keep training.save_every positive for mid-epoch resume.")
         if (
             Path(resume_from).expanduser().resolve().parent == output_dir.resolve()
             and best_path.is_file()
@@ -324,12 +341,67 @@ def train(
                 flush=True,
             )
             for name, loader in train_loaders.items():
-                print(f"{name} train: {getattr(loader.dataset, 'coverage', {})}", flush=True)
+                print(
+                    f"{name} train: {getattr(loader.dataset, 'coverage', {})}",
+                    flush=True,
+                )
 
     history = []
     validation = None
     validations = {}
     parallel = None
+
+    def make_state(finished):
+        state = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "run_id": run_id,
+            "epoch": finished,
+            "optimizer_steps": optimizer_steps,
+            "best_score": best_score,
+            "history": log,
+            "model_config": model_metadata(architecture),
+            "training_contract": contract,
+        }
+        if architecture.action_labels:
+            state["anticipation"] = {
+                "labels": architecture.action_labels,
+                "horizon_sec": architecture.anticipation_horizon_sec,
+                "excluded_actions": config.anticipation.excluded_actions,
+                "namespaces": namespaces,
+                "sources": sorted(
+                    {source.data.source for source in configs.values() if action_supervised(source)}
+                ),
+            }
+        return state
+
+    def snapshot(partial=None, *, result=None):
+        phase = "train" if result is None else "val"
+        local = {"cpu": torch.get_rng_state()}
+        if device.type == "cuda":
+            local["cuda"] = torch.cuda.get_rng_state(device)
+        states = [local]
+        if world_size() > 1:
+            states = [None] * world_size()
+            torch.distributed.all_gather_object(states, local)
+        if rank() == 0:
+            state = make_state(epoch - 1)
+            state["pending_epoch"] = {
+                "phase": phase,
+                "partial": partial,
+                "rng": states,
+                "result": asdict(result) if result is not None else None,
+            }
+            with atomic_output(last_path) as pending:
+                torch.save(state, pending)
+            step = partial["steps"] if partial else result.optimizer_steps
+            print(
+                f"Saved {last_path} epoch={epoch} step={step} resume={phase}",
+                flush=True,
+            )
+        if world_size() > 1:
+            torch.distributed.barrier()
+
     for epoch in range(completed + 1, settings.epochs + 1):
         torch.manual_seed(settings.seed + epoch + rank())
         for loader in train_loaders.values():
@@ -343,17 +415,45 @@ def train(
         if world_size() > 1 and (parallel is None or settings.backbone_warmup_epochs == epoch - 1):
             parallel = None
             parallel = parallel_loss(model, device)
-        result = train_epoch(
-            model,
-            train_batches,
-            optimizer,
-            settings,
-            device,
-            anticipation_config=config.anticipation,
-            memory_config=architecture.memory if architecture.memory.enabled else None,
-            segmentation_config=config.segmentation,
-            parallel=parallel,
-        )
+        partial = None
+        if pending_epoch:
+            rng = pending_epoch["rng"][rank()]
+            torch.set_rng_state(rng["cpu"])
+            if device.type == "cuda" and "cuda" in rng:
+                torch.cuda.set_rng_state(rng["cuda"], device)
+            partial = pending_epoch["partial"]
+            print(f"Resuming epoch {epoch} phase={pending_epoch['phase']}", flush=True)
+        if pending_epoch and pending_epoch["phase"] == "val":
+            result = EpochResult(**pending_epoch["result"])
+        else:
+            total = min(len(train_batches), settings.max_batches_per_epoch or len(train_batches))
+            offset = partial["steps"] + partial["skipped"] if partial else 0
+            progress = Progress(
+                output_dir,
+                epoch,
+                settings.epochs,
+                "train",
+                total,
+                settings.log_every,
+                offset,
+            )
+            result = train_epoch(
+                model,
+                train_batches,
+                optimizer,
+                settings,
+                device,
+                anticipation_config=config.anticipation,
+                memory_config=architecture.memory if architecture.memory.enabled else None,
+                segmentation_config=config.segmentation,
+                parallel=parallel,
+                progress=progress,
+                snapshot=snapshot,
+                partial=partial,
+            )
+            if val_loaders:
+                snapshot(result=result)
+        pending_epoch = None
         if settings.require_visor_masks and not any(
             counts.get("mask_dice") or counts.get("mask_bce")
             for name, counts in result.source_loss_counts.items()
@@ -383,6 +483,14 @@ def train(
                 anticipation_targets=targets[name],
                 use_memory=training_sources[name].use_memory,
                 segment_actions=training_sources[name].segment_actions,
+                progress=Progress(
+                    output_dir,
+                    epoch,
+                    settings.epochs,
+                    f"val/{name}",
+                    min(len(loader), config.evaluation.max_batches or len(loader)),
+                    settings.log_every,
+                ),
             )
             for name, loader in val_loaders.items()
         }
@@ -390,6 +498,8 @@ def train(
         score = (
             _primary_score(validation, configs[primary], targets[primary]) if validation else None
         )
+        if validation and validation.metrics.get("excluded_decode_windows"):
+            score = None  # Incomplete validation cannot select the best checkpoint.
         improved = score is not None and (best_score is None or score > best_score)
         if improved:
             best_score = score
@@ -401,27 +511,7 @@ def train(
                 "validations": {name: value.metrics for name, value in validations.items()},
             }
         )
-        state = {
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "run_id": run_id,
-            "epoch": epoch,
-            "optimizer_steps": optimizer_steps,
-            "best_score": best_score,
-            "history": log,
-            "model_config": model_metadata(architecture),
-            "training_contract": contract,
-        }
-        if architecture.action_labels:
-            state["anticipation"] = {
-                "labels": architecture.action_labels,
-                "horizon_sec": architecture.anticipation_horizon_sec,
-                "excluded_actions": config.anticipation.excluded_actions,
-                "namespaces": namespaces,
-                "sources": sorted(
-                    {source.data.source for source in configs.values() if action_supervised(source)}
-                ),
-            }
+        state = make_state(epoch)
         if improved:
             best_checkpoint = best_path
         if rank() == 0:
@@ -444,7 +534,12 @@ def train(
         if world_size() > 1:
             torch.distributed.barrier()
     return TrainingResult(
-        last_path, best_checkpoint, tuple(history), validation, optimizer_steps, validations
+        last_path,
+        best_checkpoint,
+        tuple(history),
+        validation,
+        optimizer_steps,
+        validations,
     )
 
 
@@ -505,6 +600,16 @@ def _evaluate_split(config, split, model, checkpoint, source):
         anticipation_targets=future_targets,
         use_memory=uses_memory(source_config),
         segment_actions=segment_actions,
+        progress=Progress(
+            output,
+            1,
+            1,
+            f"{split}/{name}",
+            min(len(loader), config.evaluation.max_batches or len(loader)),
+            config.training.log_every,
+        )
+        if split == "val"
+        else None,
     )
 
 

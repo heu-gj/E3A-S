@@ -406,9 +406,9 @@ def test_target_recall_uses_marginals_and_excludes_weak_links():
 
 
 def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch):
+    from e3a.data.datasets.entityseg import GROUPS, EntitySegDataset, build_index, sources
     from pycocotools import mask as coco
 
-    from e3a.data.datasets.entityseg import GROUPS, EntitySegDataset, build_index, sources
     from e3a.runner import train
 
     monkeypatch.setenv("ENTITYSEG_ROOT", str(tmp_path))
@@ -673,3 +673,33 @@ def test_relation_comparison():
     other[0]["optimizer_steps"] = 1
     with pytest.raises(ValueError, match="optimizer"):
         tool["compare"](run, other)
+
+
+def test_epic_decode_retry_and_exclusion(unified_clip, monkeypatch):
+    from e3a.data.datasets import visor
+
+    data = build_dataset(unified_clip, "train")
+    read = visor.read_frames_with_layout
+    expected = data[0]["rgb"]
+    calls = []
+
+    def retry(*args, **kwargs):
+        calls.append(kwargs.get("preroll", 0))
+        if not kwargs:
+            raise OSError("seek failed")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(visor, "read_frames_with_layout", retry)
+    torch.testing.assert_close(data[0]["rgb"], expected)
+    assert calls == [0, 120]
+
+    def broken(*args, **kwargs):
+        raise OSError("broken stream")
+
+    monkeypatch.setattr(visor, "read_frames_with_layout", broken)
+    with pytest.raises(OSError, match="broken stream"):
+        data[0]
+    unified_clip.data.epic_skip_bad_rgb = True
+    record = build_dataset(unified_clip, "train")[0]["_decode_error"]
+    assert record["sample"] == "clip"
+    assert record["frames"] == list(range(2, 17, 2))

@@ -32,17 +32,40 @@ class SourceBatches:
         return self.batches
 
     def __iter__(self) -> Iterator[tuple[str, TrainingSource, object]]:
+        yield from self.from_batch(0)
+
+    def from_batch(self, offset):
+        # Replay the schedule and sampler indices only, without decoding earlier windows.
         credit = dict.fromkeys(self.sources, 0)
         total = sum(self.weights.values())
         streams = {}
-        for _ in range(self.batches):
+        pending = dict.fromkeys(self.sources, 0)
+        for index in range(self.batches):
             for name in credit:
                 credit[name] += self.weights[name]
             name = max(credit, key=credit.get)
             credit[name] -= total
             source = self.sources[name]
+            if index < offset:
+                pending[name] += 1
+                continue
             if name not in streams:
-                streams[name] = iter(source.loader)
+                sampler = getattr(source.loader, "batch_sampler", None)
+                if hasattr(sampler, "skip_once"):
+                    cycles, offset_in_cycle = divmod(pending[name], len(source.loader))
+                    for _ in range(cycles):
+                        for _batch in sampler:
+                            pass
+                    sampler.skip_once = offset_in_cycle
+                    streams[name] = iter(source.loader)
+                else:
+                    streams[name] = iter(source.loader)
+                    for _ in range(pending[name]):
+                        try:
+                            next(streams[name])
+                        except StopIteration:
+                            streams[name] = iter(source.loader)
+                            next(streams[name])
             try:
                 batch = next(streams[name])
             except StopIteration:
