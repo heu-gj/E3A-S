@@ -37,34 +37,9 @@ class EpochResult:
     source_loss_counts: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
-def train_epoch(
-    model: nn.Module,
-    loader: DataLoader | SourceBatches,
-    optimizer: torch.optim.Optimizer,
-    config: TrainingConfig,
-    device: torch.device,
-    *,
-    anticipation_targets: AnticipationTargets | None = None,
-    anticipation_config: AnticipationConfig | None = None,
-    memory_config: MemoryConfig | None = None,
-    use_memory: bool | None = None,
-    registered_depth: bool | None = None,
-    segmentation_config: ActionSegmentationConfig | None = None,
-    parallel: DistributedDataParallel | None = None,
-    progress=None,
-    snapshot=None,
-    previews=None,
-    quick=None,
-    inspect_gradients=None,
-    inspect_components=None,
-    partial=None,
-) -> EpochResult:
-    model.train()
-    if parallel is None and world_size() > 1:
-        parallel = parallel_loss(model, device)
-    geometry_config = getattr(model, "geometry_config", None)
-    configure_backbone_mode(model)
-
+def loss_weights(
+    config, geometry_config, anticipation_config, memory_config=None, segmentation_config=None
+):
     weights = vars(config.loss).copy()
     if segmentation_config is not None and segmentation_config.enabled:
         weights["action_segmentation"] = segmentation_config.weight
@@ -100,6 +75,40 @@ def train_epoch(
         raise ValueError("Matching costs must be finite and nonnegative")
     if any(not math.isfinite(weight) or weight < 0 for weight in weights.values()):
         raise ValueError("Loss weights must be finite and nonnegative.")
+    return weights
+
+
+def train_epoch(
+    model: nn.Module,
+    loader: DataLoader | SourceBatches,
+    optimizer: torch.optim.Optimizer,
+    config: TrainingConfig,
+    device: torch.device,
+    *,
+    anticipation_targets: AnticipationTargets | None = None,
+    anticipation_config: AnticipationConfig | None = None,
+    memory_config: MemoryConfig | None = None,
+    use_memory: bool | None = None,
+    registered_depth: bool | None = None,
+    segmentation_config: ActionSegmentationConfig | None = None,
+    parallel: DistributedDataParallel | None = None,
+    progress=None,
+    snapshot=None,
+    previews=None,
+    quick=None,
+    inspect_gradients=None,
+    inspect_components=None,
+    partial=None,
+) -> EpochResult:
+    model.train()
+    if parallel is None and world_size() > 1:
+        parallel = parallel_loss(model, device)
+    geometry_config = getattr(model, "geometry_config", None)
+    configure_backbone_mode(model)
+
+    weights = loss_weights(
+        config, geometry_config, anticipation_config, memory_config, segmentation_config
+    )
     if config.max_grad_norm is not None and (
         not math.isfinite(config.max_grad_norm) or config.max_grad_norm <= 0
     ):

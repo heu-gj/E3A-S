@@ -84,7 +84,21 @@ def main():
         action="store_true",
         help="First fit step only: weighted loss gradients on shared queries",
     )
+    p.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Export offline features, attention, timeline and gradient comparisons",
+    )
+    p.add_argument(
+        "--grad-samples",
+        type=int,
+        default=3,
+        help="Training examples per source in diagnosis mode, 0 for images only",
+    )
+    p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
+    if args.diagnose and (args.fit_steps or args.source != "all" or args.grad_samples < 0):
+        p.error("--diagnose requires all sources, no fitting and nonnegative --grad-samples")
     if args.component_grads and not args.fit_steps:
         p.error("--component-grads requires --fit-steps")
     if args.index < 0 or args.fit_steps < 0 or (args.fit_steps and args.source == "all"):
@@ -113,13 +127,12 @@ def main():
     )
     split = "train" if args.fit_steps else "val"
     output = args.output / f"e{epoch:03}_b{batch_no:06}_{split}_{args.index}"
-    output.mkdir(parents=True, exist_ok=True)
+
     del saved
     model.to(device)
     configure_backbone(model, cfg.training, epoch=None)
     sources = data_sources(cfg)
-    for key in sources if args.source == "all" else [args.source]:
-        source = sources[key]
+    for key, source in sources.items():
         data = source.data
         for field, value in contract.get("source_data", {}).get(key, {}).items():
             if field in ("root", "epic_rgb_root", "epic_annotations"):
@@ -134,6 +147,14 @@ def main():
                 "entityseg_buckets",
             ):
                 setattr(data, field, value)
+    if args.diagnose:
+        from e3a.diagnostics import diagnose
+
+        diagnose(model, sources, arch, cfg, device, args, epoch, batch_no)
+        return
+    output.mkdir(parents=True, exist_ok=True)
+    for key in sources if args.source == "all" else [args.source]:
+        source = sources[key]
         ds = build_dataset(source, split)
         item = ds[args.index]
         if "_decode_error" in item:

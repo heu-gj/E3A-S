@@ -598,6 +598,35 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         assert "mask_scores" in json.loads(
             (tmp_path / "quality/previews/visor_queries_latest.json").read_text()
         )
+        import zipfile
+
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "inspect_queries.py",
+                "--device",
+                "cpu",
+                "--checkpoint",
+                str(tmp_path / "quality/last.pt"),
+                "--diagnose",
+                "--grad-samples",
+                "1",
+                "--output",
+                str(tmp_path / "diagnostics"),
+            ],
+        )
+        runpy.run_path(str(ROOT / "tools/inspect_queries.py"), run_name="__main__")
+        with zipfile.ZipFile(next((tmp_path / "diagnostics").glob("*.zip"))) as z:
+            assert {
+                "dashboard.html",
+                "epic/timeline.jpg",
+                "entity/features.jpg",
+                "visor/attention.jpg",
+            } <= set(z.namelist())
+            stats = json.loads(z.read("summary.json"))
+            assert stats["entity"]["train"][0]["gradient_l2"]["entity_queries"] > 0
+            assert len(stats["conflicts"]) == 3
+            assert not any(name.endswith(".pt") for name in z.namelist())
     assert counts["entity"]["mask_dice"] == 1
     assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
     assert counts["epic"]["future_action"] == (2 if three else 1)
