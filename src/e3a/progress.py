@@ -99,6 +99,7 @@ class Progress:
                 "future_verb": "Verb",
                 "future_noun": "Noun",
                 "future_action": "Action",
+                "future_semantic": "SemKL",
                 "mask_bce": "Mask",
                 "mask_dice": "Dice",
                 "mask_boundary": "Edge",

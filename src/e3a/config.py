@@ -135,6 +135,8 @@ class AnticipationConfig:
     target_weight: float = 1.0
     onset_weight: float = 1.0
     noun_weight: float = 1.0
+    semantic_weight: float = 0.0
+    semantic_noun_indices: list[int] = field(default_factory=list)
     action_weight: float = 1.0
 
 

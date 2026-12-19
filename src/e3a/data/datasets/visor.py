@@ -377,6 +377,7 @@ class VISORDataset(Dataset):
             split_ids = {row["narration_id"] for rows in actions.values() for row in rows}
         weak = epic_protocol and split == "train" and config.epic_weak_grounding
         self.category_count = 0
+        self.category_names = defaultdict(set)
         self.grounded = epic_protocol and (
             config.epic_weak_grounding or config.target_annotations is not None
         )
@@ -449,7 +450,11 @@ class VISORDataset(Dataset):
             if config.visor_auto_categories and split == "train":
                 for items in objects.values():
                     for obj in items:
-                        self.category_count = max(self.category_count, int(obj["class_id"]) + 1)
+                        cid = int(obj["class_id"])
+                        self.category_count = max(self.category_count, cid + 1)
+                        label = " ".join(str(obj.get("name") or "").casefold().split())
+                        if label and cid >= 0:
+                            self.category_names[cid].add(label)
             names = (
                 {
                     row["narration_id"]: (row.get("noun") or "").strip().casefold()

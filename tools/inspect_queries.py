@@ -95,8 +95,16 @@ def main():
         default=3,
         help="Training examples per source in diagnosis mode, 0 for images only",
     )
+    p.add_argument(
+        "--epic-samples",
+        type=int,
+        default=0,
+        help="Extra seeded EPIC validation windows for semantic agreement statistics",
+    )
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
+    if args.epic_samples < 0 or (args.epic_samples and not args.diagnose):
+        p.error("--epic-samples requires --diagnose and a nonnegative count")
     if args.diagnose and (args.fit_steps or args.source != "all" or args.grad_samples < 0):
         p.error("--diagnose requires all sources, no fitting and nonnegative --grad-samples")
     if args.component_grads and not args.fit_steps:
@@ -128,6 +136,7 @@ def main():
     split = "train" if args.fit_steps else "val"
     output = args.output / f"e{epoch:03}_b{batch_no:06}_{split}_{args.index}"
 
+    category_names = saved.get("visor_category_names")
     del saved
     model.to(device)
     configure_backbone(model, cfg.training, epoch=None)
@@ -150,7 +159,7 @@ def main():
     if args.diagnose:
         from e3a.diagnostics import diagnose
 
-        diagnose(model, sources, arch, cfg, device, args, epoch, batch_no)
+        diagnose(model, sources, arch, cfg, device, args, epoch, batch_no, category_names)
         return
     output.mkdir(parents=True, exist_ok=True)
     for key in sources if args.source == "all" else [args.source]:

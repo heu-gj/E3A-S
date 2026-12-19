@@ -331,6 +331,35 @@ def test_grounded_gradients_and_duplicate_suppression():
         scores[0, -1] = 0
         scores[0, slot] = 4
     assert objective().total < loss.total
+    ann["semantic_map"] = ids
+    pred["entity_class_logits"] = torch.tensor([0.0, 3.0]).repeat(1, 1, 5, 1).requires_grad_()
+    pred["future_noun_logits"] = torch.zeros(1, 6, 2, requires_grad=True)
+
+    def linked(weak=False, noun=0):
+        return compute_entity_loss(
+            pred,
+            ann,
+            EntityLossConfig(),
+            future_events=[
+                FutureEvent(
+                    True,
+                    0,
+                    event_valid=False,
+                    target_instance_id=1,
+                    noun_index=noun,
+                    weak_target=weak,
+                )
+            ],
+            future_config=AnticipationConfig(semantic_weight=0.2, semantic_noun_indices=[1, 0]),
+        )
+
+    semantic = linked()
+    assert semantic.future_counts["future_semantic"] == 1
+    semantic.components["future_semantic"].backward()
+    assert pred["future_noun_logits"].grad[0, slot, 0] < 0
+    assert pred["entity_class_logits"].grad is None
+    assert "future_semantic" not in linked(weak=True).components
+    assert "future_semantic" not in linked(noun=1).components
 
 
 def test_epic_verified_and_weak_targets(unified_clip, tmp_path):
@@ -475,6 +504,7 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         (tmp_path / "EPIC_100_validation.csv").write_text(
             ann.read_text().replace("P01_01", "P01_02")
         )
+        (tmp_path / "EPIC_100_noun_classes.csv").write_text("id,key\n5,cup\n")
         (tmp_path / "EPIC_100_test_timestamps.csv").write_text("video_id\nP03_01\n")
         (tmp_path / "EPIC_100_video_info.csv").write_text("video_id,fps\nP01_01,4\nP01_02,4\n")
         (tmp_path / "frame_mapping.json").unlink()
@@ -564,6 +594,9 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
             assert min(record["top_objects"]) >= 2
             if name == "anticipation":
                 assert "target_slot" in record
+                forecast = json.loads((preview / "anticipation_latest.json").read_text())
+                assert not forecast["grounding"]["instance_verified"]
+                assert (preview / "anticipation_e001_b000004.json").exists()
         argv = [
             "inspect_queries.py",
             "--checkpoint",
@@ -622,6 +655,8 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
                 "--checkpoint",
                 str(tmp_path / "quality/last.pt"),
                 "--diagnose",
+                "--epic-samples",
+                "2",
                 "--grad-samples",
                 "1",
                 "--output",
@@ -633,12 +668,16 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
             assert {
                 "dashboard.html",
                 "epic/timeline.jpg",
+                "epic/grounding.jpg",
                 "entity/features.jpg",
                 "visor/attention.jpg",
             } <= set(z.namelist())
             stats = json.loads(z.read("summary.json"))
             assert stats["entity"]["train"][0]["gradient_l2"]["entity_queries"] > 0
             assert len(stats["conflicts"]) == 3
+            assert 0 < stats["epic_probe"]["windows"] <= 2
+            assert stats["visor_to_noun"]["5"] == "5"
+            assert stats["epic"]["forecast"]["grounding"]["action"][1] == "5"
             if upgrade == "epic_focus":
                 assert "coarse_mask" in stats["entity"]["train"][0]["weighted_losses"]
                 assert "coarse_peak" in next(iter(stats["visor"]["attention"].values()))
@@ -978,3 +1017,39 @@ def test_focus_reuses_weights(unified_clip, monkeypatch):
         focused = new(rgb, times)[0]
         assert torch.equal(after["coarse_mask_logits"], focused["coarse_mask_logits"])
         assert not torch.equal(after["entity_tokens"], focused["entity_tokens"])
+
+
+def test_semantics_and_action_contribution():
+    from types import SimpleNamespace
+
+    from e3a.action_grounding import grounding
+    from e3a.config import EvaluationConfig
+    from e3a.semantics import noun_links, training_names
+
+    names = training_names(
+        [SimpleNamespace(category_names={0: {"cup"}, 1: {"jug", "bottle"}, 2: {"plate"}})]
+    )
+    nouns = {"12": "cup", "14": "plate", "19": "Plate"}
+    assert noun_links(names, nouns) == {0: "12"}
+    model = SimpleNamespace(action_labels=["3", "4"], noun_labels=["12", "14"])
+    out = {
+        "future_target_logits": torch.tensor([[1.0, 0.0, -5.0]]),
+        "future_verb_logits": torch.tensor([[[0.0, 10.0], [5.0, 0.0], [0.0, 1.0]]]),
+        "future_noun_logits": torch.tensor([[[0.0, 10.0], [5.0, 0.0], [0.0, 1.0]]]),
+        "entity_class_logits": torch.tensor([3.0, 1.0, 0.0]).repeat(1, 2, 2, 1),
+        "visibility_logits": torch.full((1, 2, 2), 5.0),
+        "mask_logits": torch.ones(1, 2, 2, 2, 2),
+    }
+    out["mask_logits"][0, 1, 1] = -10
+
+    def explain():
+        return grounding(out, model, ("3", "12"), EvaluationConfig(), names, nouns)
+
+    r = explain()
+    assert r["target_slot"] == 0 and r["action_slot"] == 1
+    assert r["candidates"][0]["frame"] == 1 and r["candidates"][0]["agrees_with_action"]
+    assert sum(x["action_share"] for x in r["candidates"]) == pytest.approx(1.0)
+    out["mask_logits"].fill_(-10)
+    assert explain()["candidates"][0]["frame"] is None
+    out["future_target_logits"][0, 2] = 20.0
+    assert explain()["action_slot"] is None and explain()["candidates"][0]["category"] is None

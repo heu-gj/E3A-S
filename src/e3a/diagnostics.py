@@ -15,15 +15,18 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from .action_grounding import grounding
 from .artifacts import atomic_output
 from .data.collate import collate_windows
 from .data.loader import build_dataset
 from .data.video import Letterbox
+from .evaluation.anticipation import decode_forecasts
 from .evaluation.mask_scores import mask_scores
 from .experiments import anticipation_targets
 from .models.episode import forward_window
-from .preview import _overlay
+from .preview import _overlay, action_preview
 from .query_preview import query_preview
+from .semantics import epic_names, noun_links, training_names
 from .training.backbone import configure_backbone_mode
 from .training.loop import _batch_losses, loss_weights
 from .training.sources import TrainingSource
@@ -213,7 +216,7 @@ def _timeline(path, frames, out, slots, active, vis, threshold):
 
 
 @torch.inference_mode()
-def visualize(root, name, batch, model, device, cfg):
+def visualize(root, name, batch, model, device, cfg, labels, category_names):
     model.eval()
     out, features, attn = _capture(model, batch, device)
     t = batch["rgb"].shape[1] - 1
@@ -227,6 +230,21 @@ def visualize(root, name, batch, model, device, cfg):
     ranking = rank if "mask_quality_logits" in out else vis
     hands = query["hand_count"]
     selected = list(range(hands)) if name != "entity" else []
+    record = None
+    if name == "epic":
+        image, record = action_preview(
+            model,
+            batch,
+            device,
+            labels,
+            evaluation=cfg.evaluation,
+            category_names=category_names,
+            out=out,
+        )
+        _save(folder / "grounding.jpg", image)
+        main = record.get("grounding", {}).get("action_slot")
+        if main is not None:
+            selected.append(main)
     if query.get("target_slot") is not None:
         selected.append(query["target_slot"])
     order = ranking[0, :, hands:].amax(0).argsort(descending=True).tolist()
@@ -247,6 +265,7 @@ def visualize(root, name, batch, model, device, cfg):
         ),
     }
     if name == "epic":
+        details["forecast"] = record
         details["timeline"] = _timeline(
             folder / "timeline.jpg",
             frames,
@@ -351,6 +370,64 @@ def _batches(dataset, indices, name):
         yield i, collate_windows([item])
 
 
+@torch.inference_mode()
+def _epic_probe(ds, model, device, evaluation, names, nouns, args):
+    """A reproducible validation subset independent of gradient probe sampling."""
+    model.eval()
+    rows = []
+    indices = random.Random(args.seed).sample(range(len(ds)), len(ds))
+    for i, batch in _batches(ds, indices, "epic"):
+        out, _ = forward_window(model, batch, device, use_memory=False, segment_actions=False)
+        actions = decode_forecasts(out, model.action_labels, noun_labels=model.noun_labels)[
+            0
+        ].top_actions
+        if not actions:
+            raise ValueError("EPIC semantic probe needs a noun head")
+        r = grounding(out, model, actions[0], evaluation, names, nouns)
+        del out
+        event = batch["annotations"]["action_segments"][0][0]
+        top = r["candidates"][0]
+        rows.append(
+            {
+                "index": i,
+                "sample": batch["sample_id"][0],
+                "action": actions[0],
+                "gt": [event.label, event.noun],
+                "hit5": (event.label, event.noun) in actions,
+                "target_slot": r["target_slot"],
+                "scene_share": r["scene_share"],
+                "contributor": top,
+            }
+        )
+        if len(rows) >= args.epic_samples:
+            break
+    if not rows:
+        raise ValueError("EPIC semantic probe found no decodable validation windows")
+    mapped = [r for r in rows if r["contributor"]["mapped_noun_id"] is not None]
+    known = [r for r in mapped if r["gt"][1] is not None]
+    return {
+        "windows": len(rows),
+        "requested": args.epic_samples,
+        "scene_first": sum(r["contributor"]["slot"] is None for r in rows),
+        "masked": sum(r["contributor"]["frame"] is not None for r in rows),
+        "different_slots": sum(r["target_slot"] != r["contributor"]["slot"] for r in rows),
+        "mapped": len(mapped),
+        "agreement_with_prediction": sum(r["contributor"]["agrees_with_action"] for r in mapped)
+        / len(mapped)
+        if mapped
+        else None,
+        "agreement_with_gt_noun": sum(
+            r["contributor"]["mapped_noun_id"] == r["gt"][1] for r in known
+        )
+        / len(known)
+        if known
+        else None,
+        "gt_comparable": len(known),
+        "action_hit5": sum(r["hit5"] for r in rows) / len(rows),
+        "rows": rows,
+    }
+
+
 def _dashboard(root, report):
     html = [
         """<!doctype html><html lang="zh"><meta charset="utf-8"><title>E3A 诊断</title>
@@ -360,6 +437,15 @@ img{max-width:100%}a,h2{color:#63dfca}td,th{padding:5px 16px;border-bottom:1px s
 <p>特征图逐层独立着色，PCA 颜色不能跨层比较。十字标记为余弦相似度的参考位置。注意力图为多头均值，patches 表示图像块获得的总权重，H 为归一化空间熵。颜色按图拉伸，权重很小时亮区也可能很显眼。</p>
 <p>独立掩码保留未激活的槽位。时间图每行固定同一个 Query 编号，不能据此认定它始终跟踪同一物体。VISOR 未标注区域可能包含真实目标。</p>"""
     ]
+    if "epic_probe" in report:
+        p = report["epic_probe"]
+
+        def rate(key):
+            return "无可比样本" if p[key] is None else f"{p[key]:.1%}"
+
+        html.append(f"""<h2>EPIC 动作与实体语义</h2>
+        <p>验证窗口 {p["windows"]} 个，动作 Top-5 命中率 {rate("action_hit5")}。贡献最大的候选是场景的有 {p["scene_first"]} 个，有可显示掩码的有 {p["masked"]} 个。目标概率最高和动作贡献最大不一致的有 {p["different_slots"]} 个。</p>
+        <p>在能映射类别的 {p["mapped"]} 个窗口中，实体类别与预测动作名词一致的比例为 {rate("agreement_with_prediction")}。与标注名词可比较的有 {p["gt_comparable"]} 个，一致率为 {rate("agreement_with_gt_noun")}。类别相同不能证明找对了具体实例。Share 是模型打分中的占比，不能用来证明因果关系。</p>""")
     if report["conflicts"]:
         html.append(
             "<h2>训练样本的梯度方向</h2><p>比较 EPIC 预测损失与两个分割数据源的各自加权任务损失，排除几何辅助项。负值表示这对样本梯度方向相反，不能单独证明任务间存在持续干扰。零梯度不计入有效对数。</p><table><tr><th>来源</th><th>参数</th><th>平均余弦</th><th>负值 / 有效对数</th></tr>"
@@ -381,7 +467,7 @@ img{max-width:100%}a,h2{color:#63dfca}td,th{padding:5px 16px;border-bottom:1px s
     (root / "dashboard.html").write_text("\n".join(html) + "</html>", encoding="utf8")
 
 
-def diagnose(model, sources, arch, cfg, device, args, epoch, batch_no):
+def diagnose(model, sources, arch, cfg, device, args, epoch, batch_no, category_names=None):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     output = args.output
@@ -389,6 +475,8 @@ def diagnose(model, sources, arch, cfg, device, args, epoch, batch_no):
     archive = output / f"e3a_e{epoch:03}_b{batch_no:06}_i{args.index}.zip"
     report = {"epoch": epoch, "batch": batch_no, "seed": args.seed, "conflicts": {}}
     samples = {}
+    epic_root = sources["epic"].data.epic_annotations
+    labels = (epic_names(epic_root, "verb"), epic_names(epic_root, "noun"))
     with TemporaryDirectory(dir=output) as temp:
         root = Path(temp)
         for name in PAIRS:
@@ -399,12 +487,27 @@ def diagnose(model, sources, arch, cfg, device, args, epoch, batch_no):
             if selected is None:
                 raise ValueError(f"No valid {name} sample from index {args.index}")
             i, batch = selected
-            report[name] = {"index": i, **visualize(root, name, batch, model, device, cfg)}
+            if name == "epic":
+                if category_names is None:
+                    category_names = training_names([build_dataset(sources["visor"], "train")])
+                report["visor_names"] = category_names
+                report["visor_to_noun"] = noun_links(category_names, labels[1])
+            report[name] = {
+                "index": i,
+                **visualize(root, name, batch, model, device, cfg, labels, category_names),
+            }
+            if name == "epic" and args.epic_samples:
+                print(f"EPIC semantic probe, up to {args.epic_samples} windows", flush=True)
+                report["epic_probe"] = _epic_probe(
+                    ds, model, device, cfg.evaluation, category_names, labels[1], args
+                )
             del ds
             if args.grad_samples:
                 model.train()
                 configure_backbone_mode(model)
                 ds = build_dataset(source, "train")
+                if name == "visor" and category_names is None:
+                    category_names = training_names([ds])
                 targets = anticipation_targets(source, arch, None)
                 samples[name] = []
                 rows = report[name]["train"] = []

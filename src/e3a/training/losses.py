@@ -11,6 +11,7 @@ from ..data.anticipation import FutureEvent
 from ..data.contact import contact_rows
 from ..data.entity_targets import build_entity_targets
 from ..models.heads.anticipation import future_log_joint
+from ..semantics import semantic_consistency
 from .identity import identity_consistency, identity_observations
 from .matching import match_entities
 
@@ -268,6 +269,34 @@ def compute_entity_loss(
                     )
                 if event.weak_target and "future_target" in future:
                     future["future_weak_target"] = future.pop("future_target")
+            if (
+                future_config.semantic_weight
+                and local
+                and "future_target" in future
+                and not event.weak_target
+                and event.noun_index is not None
+                and "semantic_map" in annotations
+            ):
+                # Use only the verified historical instance, never a predicted or scene slot.
+                pick = matched_ids == event.target_instance_id
+                if int(pick.sum()) == 1:
+                    slot = int(slots[pick].item())
+                    track = int(tracks[pick].item())
+                    ts = targets.visible[:, track].nonzero().flatten()
+                    if slot >= num_hands and len(ts) == 1:
+                        t = int(ts.item())
+                        semantic = annotations["semantic_map"][index, t].to(visibility.device)
+                        cid = int(semantic[targets.masks[t, track]][0].item())
+                        mapping = future_config.semantic_noun_indices
+                        if 0 <= cid < len(mapping) and mapping[cid] == event.noun_index:
+                            value = semantic_consistency(
+                                predictions["entity_class_logits"][index, t, slot],
+                                predictions["future_noun_logits"][index, slot],
+                                mapping,
+                                event.noun_index,
+                            )
+                            if value is not None:
+                                future["future_semantic"] = value
             if event.noun_index is not None:
                 noun_log_probs = (
                     predictions["future_noun_logits"][index]

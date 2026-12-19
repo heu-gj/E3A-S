@@ -33,6 +33,7 @@ from .experiments import (
 from .models import E3A
 from .preview import Previews
 from .progress import Progress, validation_table
+from .semantics import epic_names, noun_links, training_names
 from .training.backbone import configure_backbone
 from .training.loop import EpochResult, parallel_loss, train_epoch
 from .training.sources import SourceBatches, TrainingSource
@@ -174,6 +175,8 @@ def _comparable_contract(contract):
                 0.0 if anticipation.get("predict_nouns") else AnticipationConfig().action_weight
             )
             comparable["optimization_protocol"]["anticipation"] = {
+                "semantic_weight": 0.0,
+                "semantic_noun_indices": [],
                 "weak_target_weight": 0.0,
                 "action_weight": legacy_weight,
                 **anticipation,
@@ -255,7 +258,27 @@ def train(
             "left/right hand identity or instance segmentation. Check VISOR_ROOT.",
             stacklevel=2,
         )
+    category_names = training_names(loader.dataset for loader in train_loaders.values())
     config = replace(config, model=architecture)
+    if config.anticipation.semantic_weight:
+        roots = {
+            src.data.epic_annotations
+            for key, src in configs.items()
+            if src.data.source == "epic_visor"
+            and getattr(train_loaders[key].dataset, "coverage", {}).get("verified_targets", 0)
+        }
+        if len(roots) != 1 or not architecture.noun_labels or not architecture.entity_num_classes:
+            raise ValueError(
+                "Semantic consistency requires verified EPIC instance links and both vocabulary heads"
+            )
+        links = noun_links(category_names, epic_names(roots.pop(), "noun"))
+        positions = {label: i for i, label in enumerate(architecture.noun_labels)}
+        indices = [positions.get(links.get(i), -1) for i in range(architecture.entity_num_classes)]
+        if not any(i >= 0 for i in indices):
+            raise ValueError("No unambiguous VISOR to EPIC noun links")
+        config = replace(
+            config, anticipation=replace(config.anticipation, semantic_noun_indices=indices)
+        )
     contract = _training_contract(config, configs)
 
     checkpoint = load_checkpoint(resume_from) if resume_from is not None else None
@@ -426,7 +449,7 @@ def train(
     parallel = None
 
     previews = (
-        Previews(output_dir, val_loaders, configs, device, config.evaluation)
+        Previews(output_dir, val_loaders, configs, device, config.evaluation, category_names)
         if settings.preview_every and rank() == 0
         else None
     )
@@ -452,6 +475,7 @@ def train(
             "optimizer_steps": optimizer_steps,
             "best_score": best_score,
             "history": log,
+            "visor_category_names": category_names,
             "model_config": model_metadata(architecture),
             "training_contract": contract,
         }

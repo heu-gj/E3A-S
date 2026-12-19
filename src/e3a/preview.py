@@ -1,6 +1,5 @@
 """Fixed validation examples for visual checks during joint training."""
 
-import csv
 import json
 import warnings
 from copy import copy
@@ -9,6 +8,7 @@ import cv2
 import numpy as np
 import torch
 
+from .action_grounding import grounding, grounding_panel
 from .artifacts import atomic_output
 from .data.collate import collate_windows
 from .data.video import Letterbox
@@ -16,6 +16,7 @@ from .evaluation.anticipation import decode_forecasts
 from .evaluation.mask_scores import composite, mask_scores
 from .models.episode import forward_window
 from .query_preview import query_preview
+from .semantics import epic_names
 
 
 def _example(dataset, epic):
@@ -85,19 +86,12 @@ def render(model, example, device, config, label, *, queries=None):
     )
 
 
-def _names(root, kind):
-    path = root / f"EPIC_100_{kind}_classes.csv"
-    if not path.is_file():
-        return {}
-    with path.open(encoding="utf-8-sig") as stream:
-        return {
-            row["id"]: row["key"] for row in csv.DictReader(stream) if "id" in row and "key" in row
-        }
-
-
 @torch.inference_mode()
-def action_preview(model, batch, device, labels, *, queries=None):
-    out, _ = forward_window(model, batch, device, use_memory=False, segment_actions=False)
+def action_preview(
+    model, batch, device, labels, *, evaluation, category_names, queries=None, out=None
+):
+    if out is None:
+        out, _ = forward_window(model, batch, device, use_memory=False, segment_actions=False)
     if queries:
         query_preview(batch, out, batch["rgb"].shape[1] - 1, *queries)
     forecast = decode_forecasts(out, model.action_labels, noun_labels=model.noun_labels)[0]
@@ -135,11 +129,18 @@ def action_preview(model, batch, device, labels, *, queries=None):
             1,
             cv2.LINE_AA,
         )
+    if forecast.top_actions:
+        report = grounding(
+            out, model, forecast.top_actions[0], evaluation, category_names, labels[1]
+        )
+        record["grounding"] = report
+        grid = np.vstack((grid, grounding_panel(frames, out, report, evaluation.mask_threshold)))
     return grid, record
 
 
 class Previews:
-    def __init__(self, directory, loaders, configs, device, evaluation):
+    def __init__(self, directory, loaders, configs, device, evaluation, category_names=None):
+        self.category_names = category_names or {}
         self.directory = directory / "previews"
         self.sources = {
             name: (loader.dataset, configs[name].data.source == "epic_visor")
@@ -154,7 +155,7 @@ class Previews:
         if "epic" in loaders and configs["epic"].data.epic_separate_visor:
             self.sources["anticipation"] = (loaders["epic"].dataset, False)
             root = configs["epic"].data.epic_annotations
-            self.action_labels = (_names(root, "verb"), _names(root, "noun"))
+            self.action_labels = (epic_names(root, "verb"), epic_names(root, "noun"))
         self.examples = {}
         self.device = device
         self.evaluation = evaluation
@@ -182,11 +183,16 @@ class Previews:
                                 self.action_batch,
                                 self.device,
                                 self.action_labels,
+                                evaluation=self.evaluation,
+                                category_names=self.category_names,
                                 queries=(self.evaluation, *queries),
                             )
                             record.update(epoch=epoch, batch=done)
-                            with atomic_output(self.directory / "anticipation_latest.json") as tmp:
-                                tmp.write_text(json.dumps(record, indent=2))
+                            for suffix in ("latest", queries[-1]):
+                                with atomic_output(
+                                    self.directory / f"anticipation_{suffix}.json"
+                                ) as tmp:
+                                    tmp.write_text(json.dumps(record, indent=2))
                             print(
                                 f"\nEPIC {record['sample']} GT={record['gt']} Top5={record['top5']} hit={record['hit']}",
                                 flush=True,
