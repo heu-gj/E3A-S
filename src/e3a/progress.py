@@ -103,6 +103,7 @@ class Progress:
                 "mask_dice": "Dice",
                 "mask_boundary": "Edge",
                 "mask_quality": "Quality",
+                "coarse_mask": "Coarse",
                 "redundant_mask": "Overlap",
                 "duplicate": "Dup",
                 "entity_no_object": "NoObj",

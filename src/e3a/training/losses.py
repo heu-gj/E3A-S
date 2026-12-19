@@ -15,6 +15,25 @@ from .identity import identity_consistency, identity_observations
 from .matching import match_entities
 
 
+def coarse_mask_loss(logits: Tensor, masks: Tensor, valid: Tensor) -> Tensor:
+    """Per-match BCE + Dice on fractional foreground occupancy, excluding void pixels."""
+    size = logits.shape[-2:]
+
+    def pool(x):
+        return F.adaptive_avg_pool2d(x.float().unsqueeze(1), size).squeeze(1)
+
+    support = pool(valid)
+    foreground = pool(masks * valid)
+    target = foreground / support.clamp_min(1e-8)
+    bce = F.binary_cross_entropy_with_logits(logits.float(), target, reduction="none")
+    axes = (-2, -1)
+    bce = (bce * support).sum(axes) / support.sum(axes).clamp_min(1e-8)
+    prob = logits.float().sigmoid()
+    overlap = (prob * foreground).sum(axes)
+    mass = (prob * support + foreground).sum(axes)
+    return bce + 1 - (2 * overlap + 1) / (mass + 1)
+
+
 @dataclass(frozen=True)
 class EntityLoss:
     total: Tensor
@@ -387,6 +406,10 @@ def compute_entity_loss(
                 key = "entity_category"
                 future_sums[key] = future_sums.get(key, zero) + loss
                 future_counts[key] = future_counts.get(key, 0) + int(labeled.sum())
+        if weights.coarse_mask:
+            # Share final Hungarian assignments and the original valid-pixel mask.
+            logits = predictions["coarse_mask_logits"][index, frames, slots[matches]]
+            sums["coarse_mask"] = sums["coarse_mask"] + coarse_mask_loss(logits, masks, valid).sum()
         if weights.mask_quality:
             score = (
                 predictions["mask_quality_logits"][index, frames, slots[matches]].float().sigmoid()

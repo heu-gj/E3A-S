@@ -16,7 +16,7 @@ from ..geometry.entity_state import (
 )
 from ..geometry.motion import pair_features
 from .backbones import VGGTOmegaBackbone
-from .entity_interaction import EntityInteraction
+from .entity_interaction import EntityInteraction, spatial_prior
 from .entity_memory import EntityMemory, EntityMemoryUpdate
 from .heads import EntityHead
 from .heads.action_segmentation import ActionSegmentationHead
@@ -39,6 +39,11 @@ class E3A(nn.Module):
             or config.num_hand_queries >= config.num_entity_queries
         ):
             raise ValueError("Reserve zero or two hand queries and at least one object query.")
+        strengths = (config.mask_focus, config.query_competition)
+        if any(not math.isfinite(v) or v < 0 for v in strengths):
+            raise ValueError("Mask attention strengths must be finite and nonnegative")
+        if any(strengths) and not config.coarse_masks:
+            raise ValueError("Mask attention needs model.coarse_masks=true")
         if config.entity_num_classes < 0:
             raise ValueError("entity_num_classes must be nonnegative.")
         if config.entity_pair_bias and not (config.geometry.enabled and config.geometry.use_hints):
@@ -248,7 +253,8 @@ class E3A(nn.Module):
         geometry_context = None
         grid = None
         mask_grid = None
-        if geometry.enabled or self.config.multiscale_masks:
+        coarse_masks = None
+        if geometry.enabled or self.config.multiscale_masks or self.config.coarse_masks:
             grid = tuple(size // self.backbone.patch_size for size in rgb.shape[-2:])
         if memory_update is not None:
             initial_queries = self.entity_queries.expand(rgb.shape[0], -1, -1)
@@ -276,7 +282,7 @@ class E3A(nn.Module):
                 )
 
         def interact(layer: int, tokens: Tensor, patch_token_start: int) -> Tensor:
-            nonlocal entities, patches, coarse, coarse_alignment, mask_grid
+            nonlocal entities, patches, coarse, coarse_alignment, mask_grid, coarse_masks
             if layer == 11:
                 if self.config.multiscale_masks:
                     mask_grid = tokens[:, :, patch_token_start:].flatten(0, 1).unflatten(1, grid)
@@ -299,7 +305,13 @@ class E3A(nn.Module):
                         )
             layer_key = str(layer)
             if layer_key in self.entity_interactions:
-                tokens, entities = self.entity_interactions[layer_key](
+                cfg = self.config
+                prior = None
+                if layer == 20 and (cfg.mask_focus or cfg.query_competition):
+                    prior = spatial_prior(
+                        coarse_masks, cfg.num_hand_queries, cfg.mask_focus, cfg.query_competition
+                    )
+                result = self.entity_interactions[layer_key](
                     tokens,
                     entities,
                     patch_token_start,
@@ -308,12 +320,19 @@ class E3A(nn.Module):
                     geometry_config=geometry,
                     previous=geometry_context,
                     alignment=coarse_alignment,
+                    coarse_grid=grid if layer == 14 and cfg.coarse_masks else None,
+                    patch_bias=prior,
                 )
+                tokens, entities = result[:2]
+                if layer == 14 and cfg.coarse_masks:
+                    coarse_masks = result[2]
             return tokens
 
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
         predictions["entity_tokens"] = entities
+        if coarse_masks is not None:
+            predictions["coarse_mask_logits"] = coarse_masks
         predictions.update(
             self.entity_head(
                 entities, dense_features, rgb.shape[-2:], rgb=rgb, patch_grid=mask_grid

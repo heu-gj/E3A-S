@@ -160,6 +160,7 @@ def _comparable_contract(contract):
         if "loss" in contract["optimization_protocol"]:
             comparable["optimization_protocol"]["loss"] = {
                 "mask_quality": 0.0,
+                "coarse_mask": 0.0,
                 "redundant_mask": 0.0,
                 "entity_no_object": 0.0,
                 "duplicate": 0.0,
@@ -269,6 +270,9 @@ def train(
             replace(
                 previous,
                 mask_quality=architecture.mask_quality,
+                coarse_masks=architecture.coarse_masks,
+                mask_focus=architecture.mask_focus,
+                query_competition=architecture.query_competition,
                 multiscale_masks=architecture.multiscale_masks,
                 geometry=replace(
                     previous.geometry, soft_mask_training=architecture.geometry.soft_mask_training
@@ -276,6 +280,8 @@ def train(
             )
         ) != model_metadata(architecture):
             raise ValueError("Incompatible initialization architecture or vocabulary")
+    if settings.loss.coarse_mask and not architecture.coarse_masks:
+        raise ValueError("coarse_mask loss needs model.coarse_masks=true")
     if settings.loss.mask_quality and not architecture.mask_quality:
         raise ValueError("mask_quality loss needs model.mask_quality=true")
     run_id = uuid4().hex

@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - epic_quality
+  - _self_
+
+# Ablate by setting either strength to zero. Both zero leaves only auxiliary supervision.
+model:
+  coarse_masks: true
+  mask_focus: 1.0
+  query_competition: 0.5
+training:
+  loss:
+    coarse_mask: 0.5
+output_dir: outputs/epic_focus

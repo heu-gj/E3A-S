@@ -192,6 +192,11 @@ def test_end_to_end_unified_training_with_narrow_omega(
     torch.manual_seed(3)
     cfg = unified_clip
     cfg.model.refine_masks = grounded
+    if grounded:
+        cfg.model.coarse_masks = True
+        cfg.model.mask_focus = 1.0
+        cfg.model.query_competition = 0.5
+        cfg.training.loss.coarse_mask = 0.5
     cfg.training.loss.mask_boundary = float(grounded)
     if grounded:
         cfg.data.target_annotations = tmp_path / "links.jsonl"
@@ -219,6 +224,8 @@ def test_end_to_end_unified_training_with_narrow_omega(
     out, memory = model(batch["rgb"], times)
     assert memory is None and model.forecast_history is None
     assert out["entity_tokens"].shape == (1, 8, 34, 256)
+    if grounded:
+        assert out["coarse_mask_logits"].shape[:3] == (1, 8, 34)
     assert out["hand_visible"].shape == (1, 8, 2)
     assert out["entity_centers_3d"].shape == (1, 8, 34, 3)
     assert out["future_target_logits"].shape == (1, 35)
@@ -234,6 +241,7 @@ def test_end_to_end_unified_training_with_narrow_omega(
     )
     if grounded:
         assert result.loss_counts["future_target"] == 1
+        assert result.losses["coarse_mask"] > 0
         assert result.losses["mask_boundary"] > 0
         assert model.entity_head.detail.rgb[1].weight.grad.abs().sum() > 0
     for key in ("future_action", "entity_category", "visibility", "contact"):
@@ -405,8 +413,10 @@ def test_target_recall_uses_marginals_and_excludes_weak_links():
     assert metrics["future_joint_accuracy"] == 1
 
 
-@pytest.mark.parametrize("three", [False, True])
-def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch, three):
+@pytest.mark.parametrize(
+    "three,upgrade", [(False, None), (True, "epic_quality"), (True, "epic_focus")]
+)
+def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch, three, upgrade):
     from pycocotools import mask as coco
 
     from e3a.data.datasets.entityseg import GROUPS, EntitySegDataset, build_index, sources
@@ -574,7 +584,10 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         )
         assert row["preclip_grad_l2"]["entity_head.mask_embedding"] > 0
         assert "best_raw_iou" in row["final"]
-        upgraded = load_config(ROOT / "configs", overrides=["experiment=epic_quality"])
+        upgraded = load_config(ROOT / "configs", overrides=[f"experiment={upgrade}"])
+        cfg.model.coarse_masks = upgraded.model.coarse_masks
+        cfg.model.mask_focus = upgraded.model.mask_focus
+        cfg.model.query_competition = upgraded.model.query_competition
         cfg.model.multiscale_masks = True
         cfg.model.mask_quality = True
         cfg.model.geometry.soft_mask_training = True
@@ -626,6 +639,10 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
             stats = json.loads(z.read("summary.json"))
             assert stats["entity"]["train"][0]["gradient_l2"]["entity_queries"] > 0
             assert len(stats["conflicts"]) == 3
+            if upgrade == "epic_focus":
+                assert "coarse_mask" in stats["entity"]["train"][0]["weighted_losses"]
+                assert "coarse_peak" in next(iter(stats["visor"]["attention"].values()))
+                assert improved.epochs[0].source_loss_counts["visor"]["coarse_mask"] == 2
             assert not any(name.endswith(".pt") for name in z.namelist())
     assert counts["entity"]["mask_dice"] == 1
     assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
@@ -901,3 +918,63 @@ def test_entity_no_object_respects_unknown_pixels_and_hands():
     assert vis.grad[0, 0, [0, 1, 4]].count_nonzero() == 0
     del ann["object_slots_only"]
     assert "entity_no_object" not in compute_entity_loss(pred, ann, cfg).future_counts
+
+
+def test_focus_competition_and_global_fallback():
+    from e3a.models.entity_interaction import spatial_prior
+
+    x = torch.zeros(2, 2, 4, 5, 7, requires_grad=True)
+    assert not spatial_prior(x, 2, 1, 0.5).any()
+    x = x.detach()
+    x[0, 0, 2, 2, 2] = 9
+    bias = spatial_prior(x, 2, 0, 1)
+    assert not bias[:, :2].any() and not bias[1:].any()
+    assert bias[0, 2, 16] == bias[0, 2, 17] > bias[0, 2, 0]
+    x[0, 0, :2] = 100
+    assert torch.equal(bias, spatial_prior(x, 2, 0, 1))
+    x[0, 0, 3, 2, 2] = 11
+    x[0, 0, 2, 2, 5] = 9
+    assert spatial_prior(x, 2, 0, 1)[0, 2, 16] < spatial_prior(x, 2, 0, 1)[0, 2, 19]
+    assert spatial_prior(x, 2, 1, 0)[0, 2, 16] == spatial_prior(x, 2, 1, 0)[0, 2, 19]
+
+
+def test_coarse_mask_validity_and_gradients():
+    from e3a.training.losses import coarse_mask_loss
+
+    x = torch.zeros(1, 2, 2, requires_grad=True)
+    valid = torch.ones(1, 4, 4, dtype=torch.bool)
+    valid[:, :2, :2] = False
+    target = torch.zeros_like(valid, dtype=torch.float32)
+    target[:, 2:, 2:] = 1
+    value = coarse_mask_loss(x, target, valid)
+    assert torch.equal(value, coarse_mask_loss(x, target + ~valid, valid))
+    value.sum().backward()
+    assert x.grad[0, 0, 0] == 0 and x.grad[0, 1, 1] < 0 < x.grad[0, 0, 1]
+
+
+def test_focus_reuses_weights(unified_clip, monkeypatch):
+    from dataclasses import replace
+
+    monkeypatch.syspath_prepend(str(ROOT / "third_party/vggt-omega"))
+    cfg = load_config(ROOT / "configs", overrides=["experiment=epic_focus"])
+    assert (
+        cfg.model.mask_quality and cfg.model.multiscale_masks and cfg.training.loss.coarse_mask > 0
+    )
+    base = replace(
+        unified_clip.model, backbone_embed_dim=64, mask_quality=True, multiscale_masks=True
+    )
+    old = E3A(base).eval()
+    new = E3A(replace(base, coarse_masks=True)).eval()
+    new.load_state_dict(old.state_dict(), strict=True)
+    rgb = torch.rand(1, 2, 64, 96, 3).permute(0, 1, 4, 2, 3)
+    times = torch.tensor([[0.0, 1.0]])
+    with torch.no_grad():
+        before = old(rgb, times)[0]
+        after = new(rgb, times)[0]
+        assert torch.equal(before["mask_logits"], after["mask_logits"])
+        assert "coarse_mask_logits" not in before
+        new.config.mask_focus = 1.0
+        new.config.query_competition = 0.5
+        focused = new(rgb, times)[0]
+        assert torch.equal(after["coarse_mask_logits"], focused["coarse_mask_logits"])
+        assert not torch.equal(after["entity_tokens"], focused["entity_tokens"])

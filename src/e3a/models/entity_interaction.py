@@ -6,6 +6,31 @@ from ..config import GeometryConfig
 from ..geometry.alignment import GeometryMemory, Similarity
 
 
+@torch.no_grad()
+def spatial_prior(logits: Tensor, hands: int, focus: float, competition: float) -> Tensor:
+    """Patch log-bias [BT,Q,P]. Flat or empty evidence leaves global reads intact.
+
+    Use a detached prior so downstream losses cannot shrink the supervised
+    support to shortcut the coarse mask task. Never forbid a patch outright.
+    """
+    scores = logits.flatten(0, 1).float()
+
+    def local_bias(prob):
+        # Allow one neighboring patch for boundary recovery. Normalize relative
+        # to the peak so uniform maps do not push attention onto registers.
+        nearby = F.max_pool2d(prob, 3, stride=1, padding=1)
+        logp = (0.1 + 0.9 * nearby).log()
+        return logp - logp.amax((-2, -1), keepdim=True)
+
+    bias = focus * local_bias(scores.sigmoid()) if focus else torch.zeros_like(scores)
+    if competition:
+        objects = scores[:, hands:]
+        # The fixed zero logit is a background option. Hands do not compete.
+        owners = torch.cat((objects, torch.zeros_like(objects[:, :1])), dim=1).softmax(1)
+        bias[:, hands:] += competition * local_bias(owners[:, :-1])
+    return bias.flatten(2)
+
+
 class EntityInteraction(nn.Module):
     """Read patch and scene tokens, then write entity context to the scene registers."""
 
@@ -49,7 +74,9 @@ class EntityInteraction(nn.Module):
         geometry_config: GeometryConfig | None = None,
         previous: GeometryMemory | None = None,
         alignment: Similarity | None = None,
-    ) -> tuple[Tensor, Tensor]:
+        coarse_grid: tuple[int, int] | None = None,
+        patch_bias: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
         context = self.project_context(tokens[:, :, 1:]).flatten(0, 1)
         flat_entities = entities.flatten(0, 1)
         queries = self.read_norm(flat_entities)
@@ -81,7 +108,10 @@ class EntityInteraction(nn.Module):
             bias = (
                 -geometry_config.attention_strength * distance * (confidence * valid).unsqueeze(2)
             )
-            bias = F.pad(bias, (patch_token_start - 1, 0)).flatten(0, 1).to(queries.dtype)
+            bias = bias.flatten(0, 1)
+            patch_bias = bias if patch_bias is None else bias + patch_bias
+        if patch_bias is not None:
+            bias = F.pad(patch_bias, (patch_token_start - 1, 0)).to(queries.dtype)
             attention_bias = bias.repeat_interleave(self.read_attention.num_heads, dim=0)
         observed, _ = self.read_attention(
             queries, context, context, attn_mask=attention_bias, need_weights=False
@@ -100,8 +130,15 @@ class EntityInteraction(nn.Module):
             updated = self.temporal(tracks.flatten(0, 1))
             entities = updated.reshape_as(tracks).transpose(1, 2)
 
+        if coarse_grid is not None:
+            # Reuse projected image patches and updated queries. No second
+            # decoder, register pixels, or additional attention pass.
+            patches = context[:, patch_token_start - 1 :]
+            q = self.entity_norm(entities.flatten(0, 1))
+            logits = (q @ patches.transpose(1, 2)) * q.shape[-1] ** -0.5
+            coarse = logits.unflatten(0, entities.shape[:2]).unflatten(-1, coarse_grid)
         if not write_scene_registers:
-            return tokens, entities
+            return (tokens, entities, coarse) if coarse_grid is not None else (tokens, entities)
 
         normalized = self.write_norm(entities.flatten(0, 1))
         register_context = context[:, : patch_token_start - 1]
@@ -111,6 +148,5 @@ class EntityInteraction(nn.Module):
         registers = tokens[:, :, 1:patch_token_start]
         update = self.project_update(update).reshape_as(registers)
         registers = registers + (self.write_gate * update).to(registers.dtype)
-        return torch.cat(
-            (tokens[:, :, :1], registers, tokens[:, :, patch_token_start:]), dim=2
-        ), entities
+        tokens = torch.cat((tokens[:, :, :1], registers, tokens[:, :, patch_token_start:]), dim=2)
+        return (tokens, entities, coarse) if coarse_grid is not None else (tokens, entities)

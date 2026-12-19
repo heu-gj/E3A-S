@@ -119,6 +119,9 @@ class ModelConfig:
     compact_relations: bool = False
     multiscale_masks: bool = False
     mask_quality: bool = False
+    coarse_masks: bool = False
+    mask_focus: float = 0.0
+    query_competition: float = 0.0
 
 
 @dataclass
@@ -155,6 +158,7 @@ class EntityLossConfig:
     entity_category: float = 1.0
     mask_quality: float = 0.0
     redundant_mask: float = 0.0
+    coarse_mask: float = 0.0
 
 
 @dataclass

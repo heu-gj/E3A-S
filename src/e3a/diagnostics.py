@@ -160,13 +160,19 @@ def _features(path, rgb, features):
     return summary
 
 
-def _attention(path, rgb, probs, qids, attention, threshold):
+def _attention(path, rgb, probs, qids, attention, threshold, coarse=None):
     rows = []
     report = {}
     for q in qids:
         cells = [_cell(rgb, f"Q{q:02}  RGB")]
         report[q] = {}
         for layer in (14, 20):
+            if layer == 20 and coarse is not None:
+                # Fixed probability scale across slots, including empty slots.
+                p14 = coarse[q].float().sigmoid().cpu().numpy()
+                heat14 = cv2.applyColorMap(np.uint8(p14 * 255), cv2.COLORMAP_VIRIDIS)[:, :, ::-1]
+                cells.append(_cell(heat14, f"L14 mask   max {p14.max():.2f}"))
+                report[q]["coarse_peak"] = float(p14.max())
             heat = attention[layer][-1, q]
             mass = float(heat.sum())
             p = heat.flatten() / max(mass, 1e-12)
@@ -237,6 +243,7 @@ def visualize(root, name, batch, model, device, cfg):
             selected,
             attn,
             cfg.evaluation.mask_threshold,
+            out["coarse_mask_logits"][0, t] if "coarse_mask_logits" in out else None,
         ),
     }
     if name == "epic":
@@ -285,7 +292,7 @@ def _gradients(model, batch, name, targets, cfg, device):
     terms = {
         k: v * weights[k] / counts[k]
         for k, v in sums.items()
-        if not k.startswith(("coarse_", "registered_"))
+        if (k == "coarse_mask" or not k.startswith(("coarse_", "registered_")))
         and k.startswith("future_") == (name == "epic")
     }
     if not terms:
