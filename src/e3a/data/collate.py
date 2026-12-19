@@ -20,11 +20,13 @@ def collate_windows(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
         ]
     )
     annotations = [sample["annotations"] for sample in samples]
-    ragged = {"action_segments", "track_absent", "contacts"}
+    ragged = {"action_segments", "track_absent", "contacts", "instance_names"}
     batch["annotations"] = default_collate(
         [{key: value for key, value in item.items() if key not in ragged} for item in annotations]
     )
     batch["annotations"]["action_segments"] = [item["action_segments"] for item in annotations]
+    if "instance_names" in annotations[0]:
+        batch["annotations"]["instance_names"] = [item["instance_names"] for item in annotations]
     if "contacts" in annotations[0]:
         batch["annotations"]["contacts"] = [item["contacts"] for item in annotations]
     if "track_absent" in annotations[0]:

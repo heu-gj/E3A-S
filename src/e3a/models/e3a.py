@@ -40,6 +40,10 @@ class E3A(nn.Module):
             or config.num_hand_queries >= config.num_entity_queries
         ):
             raise ValueError("Reserve zero or two hand queries and at least one object query.")
+        if (config.instance_competition or config.spatial_penalty) and not config.entity_v2:
+            raise ValueError("Instance competition and spatial penalty require V2")
+        if not 0 <= config.spatial_penalty <= 4:
+            raise ValueError("Spatial penalty must be in [0,4]")
         strengths = (config.mask_focus, config.query_competition)
         if any(not math.isfinite(v) or v < 0 for v in strengths):
             raise ValueError("Mask attention strengths must be finite and nonnegative")
@@ -356,7 +360,12 @@ class E3A(nn.Module):
         if self.config.entity_v2:
             predictions.update(
                 self.entity_head(
-                    self.entity_queries, time_embedding, dense_features, mask_grid, rgb.shape[-2:]
+                    self.entity_queries,
+                    time_embedding,
+                    dense_features,
+                    mask_grid,
+                    rgb.shape[-2:],
+                    geometry=predictions if self.config.spatial_penalty else None,
                 )
             )
             entities = predictions["entity_tokens"]
@@ -480,6 +489,15 @@ class E3A(nn.Module):
             if forecast_context is not None:
                 forecast_features = forecast_features + forecast_context[:, None, None]
             visibility = predictions["visibility_logits"]
+            if "forecast_support" in predictions:
+                vis = visibility.float()
+                support = predictions["forecast_support"].float()
+                # logit(sigmoid(vis) * support) in a stable form.
+                visibility = (
+                    vis
+                    + support.log()
+                    - torch.logaddexp(torch.zeros_like(vis), vis + torch.log1p(-support))
+                )
             temporal_context = None
             if self.forecast_history is not None and view_indices is None:
                 forecast_features, visibility, temporal_context = self.forecast_history(

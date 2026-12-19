@@ -354,6 +354,10 @@ def test_grounded_gradients_and_duplicate_suppression():
         )
 
     semantic = linked()
+    noun_grad = torch.autograd.grad(
+        semantic.components["future_noun"], pred["future_noun_logits"], retain_graph=True
+    )[0]
+    assert noun_grad[0, slot, 0] < 0 and noun_grad[0, -1].count_nonzero() == 0
     assert semantic.future_counts["future_semantic"] == 1
     semantic.components["future_semantic"].backward()
     assert pred["future_noun_logits"].grad[0, slot, 0] < 0
@@ -444,7 +448,13 @@ def test_target_recall_uses_marginals_and_excludes_weak_links():
 
 @pytest.mark.parametrize(
     "three,upgrade",
-    [(False, None), (True, "epic_quality"), (True, "epic_focus"), (True, "epic_v2")],
+    [
+        (False, None),
+        (True, "epic_quality"),
+        (True, "epic_focus"),
+        (True, "epic_v2"),
+        (True, "epic_v21"),
+    ],
 )
 def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch, three, upgrade):
     from pycocotools import mask as coco
@@ -521,7 +531,7 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
             folder = sparse / "annotations" / split
             folder.mkdir(exist_ok=True)
             (folder / "P01_02.json").write_text(js.read_text().replace("P01_01", "P01_02"))
-        if upgrade == "epic_v2":
+        if upgrade in ("epic_v2", "epic_v21"):
             for image in list(sparse.rglob("*.jpg")):
                 shutil.copy(image, image.with_name(image.name.replace("0017", "0018")))
             for path in sparse.rglob("*.json"):
@@ -534,8 +544,8 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
     cfg = load_config(
         ROOT / "configs",
         overrides=[
-            "experiment=epic_v2"
-            if upgrade == "epic_v2"
+            f"experiment={upgrade}"
+            if upgrade in ("epic_v2", "epic_v21")
             else "experiment=epic_three"
             if three
             else "experiment=epic_entityseg",
@@ -580,6 +590,20 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         joint["epic"].data.epic_verified_frames = str(verified)
         assert build_dataset(joint["epic"], "train")[0]["annotations"]["mask_available"].sum() == 1
         joint["epic"].data.epic_verified_frames = None
+        if upgrade == "epic_v21":
+            link = tmp_path / "targets.jsonl"
+            link.write_text(
+                json.dumps({"sample_id": "clip", "image": jpg.name, "target_object_id": "b"})
+            )
+            joint["epic"].data.target_annotations = link
+            with pytest.raises(ValueError, match="verified JPEG"):
+                build_dataset(joint["epic"], "train")
+            for data in (cfg.data, cfg.sources["epic"]):
+                data.epic_verified_frames = str(verified)
+                data.target_annotations = link
+            linked = data_sources(cfg)["epic"]
+            assert build_dataset(linked, "train")[0]["annotations"]["grounding_id"] == 2
+            assert not build_dataset(linked, "val")[0]["annotations"]["mask_available"].any()
     cfg.data.epic_weak_grounding = False
     cfg.sources["epic"].epic_weak_grounding = False
     with pytest.warns(UserWarning, match="randomly initialized"):
@@ -587,9 +611,11 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
     assert result.optimizer_steps == (4 if three else 2)
     counts = result.epochs[0].source_loss_counts
     if three:
-        if upgrade == "epic_v2":
+        if upgrade in ("epic_v2", "epic_v21"):
             import zipfile
 
+            if upgrade == "epic_v21":
+                assert counts["epic"]["future_target"] == 1
             assert counts["visor"]["object_noun"] == 2
             assert counts["visor"]["aux_mask"] == counts["visor"]["ownership"] == 4
             assert counts["epic"]["future_action"] == 2
@@ -611,7 +637,20 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
             runpy.run_path(str(ROOT / "tools/inspect_queries.py"), run_name="__main__")
             with zipfile.ZipFile(next((tmp_path / "diag").glob("*.zip"))) as archive:
                 assert "visor/decoder_masks.jpg" in archive.namelist()
+                assert "epic/anticipation_resolved_probe.jpg" in archive.namelist()
+                assert (
+                    "raw_duplicate_pairs"
+                    in json.loads(archive.read("summary.json"))["epic"]["mask_probe"]["window"]
+                )
                 assert "last_only" in json.loads(archive.read("summary.json"))["epic"]["mask_probe"]
+            if upgrade == "epic_v2":
+                # V2.1 can warm-start from V2 with no manual links or extra weights.
+                cfg.model.instance_competition = True
+                cfg.model.spatial_penalty = 1.0
+                cfg.training.initialize_from = tmp_path / "out/last.pt"
+                cfg.output_dir = tmp_path / "warm"
+                resumed = train(cfg)
+                assert not resumed.epochs[0].source_loss_counts["epic"].get("future_target")
             return
         assert counts["visor"]["mask_dice"] == 2
         assert not counts["epic"].get("mask_dice")

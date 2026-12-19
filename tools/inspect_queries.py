@@ -123,6 +123,7 @@ def main():
     cfg.evaluation = replace(cfg.evaluation, **protocol.get("evaluation", {}))
     cfg.anticipation = replace(cfg.anticipation, **protocol.get("anticipation", {}))
     arch = checkpoint_model_config(cfg.model, saved)
+    cfg.model = arch
     arch.backbone_autocast = device.type == "cuda" and arch.backbone_autocast
     model = E3A(arch)
     model.load_state_dict(saved["model"], strict=True)
@@ -150,6 +151,10 @@ def main():
             elif field in (
                 "image_size",
                 "frames_per_window",
+                "epic_verified_frames",
+                "target_annotations",
+                "window_stride",
+                "frame_stride",
                 "epic_sample_period_sec",
                 "epic_gap_sec",
                 "epic_lookback_sec",

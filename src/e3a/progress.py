@@ -96,6 +96,7 @@ class Progress:
             if self.live:
                 print()
             columns = {
+                "future_target": "Target",
                 "future_verb": "Verb",
                 "future_noun": "Noun",
                 "future_action": "Action",

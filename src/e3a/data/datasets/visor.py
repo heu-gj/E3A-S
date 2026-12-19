@@ -268,8 +268,10 @@ class VISORDataset(Dataset):
         separate = config.epic_separate_visor
         if separate and epic_protocol:
             media_splits = ("train",) if split == "train" and config.epic_verified_frames else ()
-            if not self.dense_rgb or config.epic_weak_grounding or config.target_annotations:
-                raise ValueError("Separate VISOR needs EPIC RGB without unverified target links.")
+            if not self.dense_rgb or config.epic_weak_grounding:
+                raise ValueError("Separate VISOR needs EPIC RGB without weak links.")
+            if config.target_annotations and not config.epic_verified_frames:
+                raise ValueError("EPIC targets require a verified JPEG to MP4 mapping")
         video_files = {}
         if root is None:
             media_splits = ()
@@ -372,7 +374,19 @@ class VISORDataset(Dataset):
                     raise ValueError(f"Requested VISOR IDs held out for EPIC: {sorted(overlap)}")
                 selected = [video for video in selected if video not in held_out]
 
-        links = read_links(config.target_annotations) if epic_protocol else {}
+        links = (
+            read_links(config.target_annotations)
+            if epic_protocol and (not separate or split == "train")
+            else {}
+        )
+        if (
+            separate
+            and epic_protocol
+            and split == "train"
+            and config.target_annotations
+            and not links
+        ):
+            raise ValueError("Empty EPIC target links file")
         if links:
             split_ids = {row["narration_id"] for rows in actions.values() for row in rows}
         weak = epic_protocol and split == "train" and config.epic_weak_grounding
@@ -484,6 +498,12 @@ class VISORDataset(Dataset):
         if links:
             skipped = (links.keys() & split_ids) - {w.narration_id for w in self.windows}
             self.coverage["links_outside_windows"] = len(skipped)
+            if separate:
+                missing = links.keys() - {w.narration_id for w in self.windows}
+                if missing:
+                    raise ValueError(
+                        f"Target links outside selected EPIC training windows: {sorted(missing)[:5]}"
+                    )
         if not self.windows:
             raise ValueError(
                 f"No usable {config.source} {split} windows. Check RGB and annotation coverage."
@@ -548,6 +568,7 @@ class VISORDataset(Dataset):
                             "error": str(exc),
                         }
                     }
+        instance_names = {}
         for position, frame in enumerate(window.frames):
             if decoded is None:
                 image = cv2.imread(str(frame.path), cv2.IMREAD_COLOR)
@@ -583,6 +604,12 @@ class VISORDataset(Dataset):
                     uncertain = np.isin(ids, ignored)
                     ids[uncertain] = semantic[uncertain] = -1
                 contacts.append(tuple(_contacts(objects, offset)))
+                instance_names.update(
+                    {
+                        i: " ".join(str(obj.get("name") or "").casefold().split())
+                        for i, obj in enumerate(objects, offset + 1)
+                    }
+                )
                 offset += len(objects)
             instances.append(ids)
             semantics.append(semantic)
@@ -598,6 +625,7 @@ class VISORDataset(Dataset):
                 "instance_map": masks,
                 "hand_instance_ids": torch.tensor(hand_ids),
                 "semantic_map": torch.from_numpy(np.stack(semantics)),
+                "instance_names": instance_names,
                 "pixel_valid": masks >= 0,
                 "mask_available": torch.tensor(available),
                 "frame_local_instances": torch.tensor(True),

@@ -221,6 +221,15 @@ def mask_profile(out, hands):
     probs = out.get("raw_mask_logits", out["mask_logits"])[0, -1, hands:].float().sigmoid()
     active = scores >= 0.5
     result = {"active": int(active.sum())}
+    raw = (probs >= 0.5).flatten(1).float()
+    area = raw.sum(1)
+    inter = raw @ raw.T
+    duplicate = (inter / (area[:, None] + area[None, :] - inter).clamp_min(1) >= 0.7).triu(1)
+    retained = out["visibility_logits"][0, -1, hands:].sigmoid() >= 0.5
+    result["raw_duplicate_pairs"] = int((duplicate & active[:, None] & active[None, :]).sum())
+    result["retained_duplicate_pairs"] = int(
+        (duplicate & retained[:, None] & retained[None, :]).sum()
+    )
     for threshold in (0.3, 0.5, 0.7):
         masks = (probs[active] >= threshold).byte().cpu().numpy()
         areas = masks.sum((1, 2))
@@ -496,6 +505,7 @@ def _epic_probe(ds, model, device, evaluation, names, nouns, args):
     return {
         "windows": len(rows),
         "requested": args.epic_samples,
+        "target_scene_first": sum(r["target_slot"] is None for r in rows),
         "scene_first": sum(r["contributor"]["slot"] is None for r in rows),
         "masked": sum(r["contributor"]["frame"] is not None for r in rows),
         "different_slots": sum(r["target_slot"] != r["contributor"]["slot"] for r in rows),
@@ -532,7 +542,7 @@ img{max-width:100%}a,h2{color:#63dfca}td,th{padding:5px 16px;border-bottom:1px s
             return "无可比样本" if p[key] is None else f"{p[key]:.1%}"
 
         html.append(f"""<h2>EPIC 动作与实体语义</h2>
-        <p>验证窗口 {p["windows"]} 个，动作 Top-5 命中率 {rate("action_hit5")}。贡献最大的候选是场景的有 {p["scene_first"]} 个，有可显示掩码的有 {p["masked"]} 个。目标概率最高和动作贡献最大不一致的有 {p["different_slots"]} 个。</p>
+        <p>验证窗口 {p["windows"]} 个，动作 Top-5 命中率 {rate("action_hit5")}。目标先验最高为场景的有 {p["target_scene_first"]} 个。贡献最大的候选是场景的有 {p["scene_first"]} 个，有可显示掩码的有 {p["masked"]} 个。目标概率最高和动作贡献最大不一致的有 {p["different_slots"]} 个。</p>
         <p>在能映射类别的 {p["mapped"]} 个窗口中，实体类别与预测动作名词一致的比例为 {rate("agreement_with_prediction")}。与标注名词可比较的有 {p["gt_comparable"]} 个，一致率为 {rate("agreement_with_gt_noun")}。类别相同不能证明找对了具体实例。Share 是模型打分中的占比，不能用来证明因果关系。</p>""")
     if report["conflicts"]:
         html.append(

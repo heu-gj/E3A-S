@@ -1,0 +1,19 @@
+# @package _global_
+defaults:
+  - epic_v2
+  - _self_
+
+model:
+  instance_competition: true
+  spatial_penalty: 1.0
+data:
+  target_annotations: ${oc.env:E3A_TARGETS,null}
+anticipation:
+  target_weight: 1.0
+training:
+  initialize_from: ${oc.env:E3A_INIT,null}
+  loss:
+    duplicate: 0.25
+    redundant_mask: 0.2
+    ownership: 1.0
+output_dir: outputs/epic_v21

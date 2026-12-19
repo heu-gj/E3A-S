@@ -97,3 +97,35 @@ def test_decoder_can_fit_one_hand_and_an_object():
             for mask, instance in zip(pred["mask_logits"][0, 0, active] >= 0, [1, 2], strict=True):
                 truth = ids[0, 0] == instance
                 assert (mask & truth).sum() > 0.8 * (mask | truth).sum()
+
+
+def test_resolved_pool_drops_foreign_pixels_and_empty_queries():
+    from e3a.models.v2 import pool_instances
+
+    pixels = torch.tensor([[[[2.0, 200.0]]]])
+    scores = torch.tensor([[[[5.0, -20.0]], [[-20.0, -20.0]]]])
+    pooled = pool_instances(scores, pixels, resolved=True)
+    torch.testing.assert_close(pooled, torch.tensor([[[2.0], [0.0]]]))
+    # Tiny raw probabilities must not produce the global feature average.
+    scores.requires_grad_()
+    result = pool_instances(scores, pixels)
+    assert result[0, 1].abs().max() < 0.001
+    result.sum().backward()
+    assert scores.grad.isfinite().all()
+
+
+def test_peak_3d_cost_scale_invalid_geometry_and_hands():
+    from e3a.models.v2 import spatial_cost
+
+    logits = torch.full((1, 4, 5, 9), -6.0)
+    logits[:, :, :, :4] = 6
+    xyz = torch.zeros(1, 1, 5, 9, 3)
+    xyz[:, :, :, 5:, 0] = 2
+    depth = torch.ones(1, 1, 5, 9)
+    valid = depth.bool()
+    cost = spatial_cost(logits, xyz, valid, depth)
+    assert not cost[:, :2].any()
+    assert not cost[:, :, 2, 1].any()
+    assert cost[0, 2, 2, 7] > 0.99
+    torch.testing.assert_close(cost, spatial_cost(logits, xyz * 5, valid, depth * 5))
+    assert not spatial_cost(logits, xyz * float("nan"), ~valid, depth).any()

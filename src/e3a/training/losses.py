@@ -312,6 +312,20 @@ def compute_entity_loss(
                     future["future_action"] = -(
                         joint[index, :, event.verb_index] + noun_log_probs
                     ).logsumexp(0)
+                if (
+                    local
+                    and "future_target" in future
+                    and not event.weak_target
+                    and future_config.target_weight
+                ):
+                    # A verified instance must explain the noun and action itself.
+                    # The target likelihood is already counted in future_target.
+                    pick = forecast_slots[forecast_ids == event.target_instance_id]
+                    if pick.numel() != 1 or int(pick.item()) < num_hands:
+                        raise ValueError("Expected a single verified historical object slot")
+                    future["future_noun"] = -noun_log_probs[pick].squeeze()
+                    if event.verb_index is not None:
+                        future["future_action"] = future["future_verb"] + future["future_noun"]
             for name, value in future.items():
                 future_sums[name] = future_sums.get(name, zero) + value
                 future_counts[name] = future_counts.get(name, 0) + 1
@@ -439,6 +453,12 @@ def compute_entity_loss(
                 if weights.object_noun and future_config and future_config.semantic_noun_indices:
                     mapping = classes.new_tensor(future_config.semantic_noun_indices)
                     labels = mapping[classes[labeled]]
+                    if future_config.instance_nouns and "instance_names" in annotations:
+                        names = annotations["instance_names"][index]
+                        ids = matched_ids[matches[labeled]].tolist()
+                        labels = labels.new_tensor(
+                            [future_config.instance_nouns.get(names.get(i, ""), -1) for i in ids]
+                        )
                     keep = labels >= 0
                     if keep.any():
                         scores = predictions["object_noun_logits"][index, frames, slots[matches]][

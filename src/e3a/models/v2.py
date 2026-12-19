@@ -41,12 +41,49 @@ def resolve_instances(logits, visibility, threshold=0.5):
     return torch.stack(outputs).view_as(logits), torch.stack(scores).view_as(visibility)
 
 
+def pool_instances(logits, pixels, *, resolved=False):
+    """Use only owned foreground for evaluation, soft per-pixel competition for training."""
+    flat = logits.flatten(2).float()
+    mass = flat.sigmoid()
+    if resolved:
+        mass = mass.masked_fill(flat < 0, 0)
+        mass = F.adaptive_avg_pool2d(mass.view_as(logits), pixels.shape[-2:]).flatten(2)
+    else:
+        mass = mass * flat.softmax(1)
+    # Never amplify a near-empty soft prediction to a full-feature average.
+    weights = mass / mass.sum(-1, keepdim=True).clamp_min(1e-8 if resolved else 1.0)
+    return weights.to(pixels) @ pixels.flatten(2).transpose(1, 2)
+
+
+@torch.no_grad()
+def spatial_cost(previous, points, valid, depth):
+    """Per-frame soft preference for the strongest local 3D mode. Never move hand masks."""
+    b, q, h, w = previous.shape
+    xyz = points.reshape(b, h * w, 3).float()
+    ok = valid.reshape(b, -1) & xyz.isfinite().all(-1)
+    z = depth.reshape(b, -1).float()
+    ok &= z.isfinite() & (z > 0)
+    xyz = xyz.masked_fill(~ok[..., None], 0)
+    strength = F.avg_pool2d(previous.float().sigmoid(), 3, 1, 1, count_include_pad=False).flatten(2)
+    peak, index = strength.masked_fill(~ok[:, None], 0).max(2)
+    center = xyz.gather(1, index[..., None].expand(-1, -1, 3))
+    scale = z.gather(1, index).clamp_min(1e-6)
+    # Distance to a peak, not the midpoint of disconnected regions. Bound the
+    # penalty to allow elongated objects and uncertain reconstructions.
+    dist = torch.cdist(center, xyz, compute_mode="donot_use_mm_for_euclid_dist") / scale[..., None]
+    cost = ((dist - 0.12) / 0.35).clamp(0, 1) * ((peak - 0.5) * 4).clamp(0, 1)[..., None]
+    cost[:, :2] = 0
+    return cost.masked_fill(~ok[:, None], 0).nan_to_num().view(b, q, h, w)
+
+
 class WindowDecoder(nn.Module):
     detail = None
 
     def __init__(self, cfg, pixel_dim, token_dim):
         super().__init__()
         d = cfg.entity_dim
+        self.competition = cfg.instance_competition
+        self.spatial_penalty = cfg.spatial_penalty
         self.heads = cfg.entity_attention_heads
         self.threshold = cfg.geometry.visibility_threshold
         self.pixel_projection = nn.Sequential(nn.Conv2d(pixel_dim, 64, 1), nn.GroupNorm(8, 64))
@@ -67,7 +104,7 @@ class WindowDecoder(nn.Module):
         self.visible = nn.Linear(d, 1)
         self.box = nn.Linear(d, 4)
 
-    def forward(self, queries, time, dense, patches, size):
+    def forward(self, queries, time, dense, patches, size, *, geometry=None):
         b, t = dense.shape[:2]
         pixels = self.pixel_projection(dense.flatten(0, 1).float())
         patch = self.patch_projection(patches.float()).permute(0, 3, 1, 2)
@@ -100,8 +137,25 @@ class WindowDecoder(nn.Module):
                 ).flatten(0, 1)
             )
         low = masks[-1]
-        weights = F.normalize(low.flatten(2).sigmoid(), p=1, dim=-1)
-        pooled = weights @ pixels.flatten(2).transpose(1, 2)
+        if self.spatial_penalty:
+            from ..geometry.entity_state import fine_patch_points
+
+            with torch.no_grad():
+                grid = low.shape[-2:]
+                xyz, valid = fine_patch_points(geometry, grid)
+                depth = F.interpolate(
+                    geometry["depth"].flatten(0, 1).permute(0, 3, 1, 2).float(),
+                    grid,
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                cost = spatial_cost(masks[-2], xyz, valid, depth)
+            low = low - self.spatial_penalty * cost
+        if self.competition:
+            pooled = pool_instances(low, pixels)
+        else:
+            weights = F.normalize(low.flatten(2).sigmoid(), p=1, dim=-1)
+            pooled = weights @ pixels.flatten(2).transpose(1, 2)
         states = self.state(
             tokens[:, None] + self.lift(pooled).unflatten(0, (b, t)) + time[:, :, None]
         )
@@ -117,8 +171,21 @@ class WindowDecoder(nn.Module):
             "aux_mask_logits": torch.stack(masks[:-1], 1).unflatten(0, (b, t)),
             "entityness_logits": exists,
         }
+        if self.training and self.competition:
+            # Attenuate unsupported slots for anticipation only. Keep visibility
+            # supervision and matching independent of this detached estimate.
+            with torch.no_grad():
+                support = (low.sigmoid() * low.softmax(1)).flatten(2).amax(2).unflatten(0, (b, t))
+                support[:, :, :2] = 1
+                out["forecast_support"] = support.clamp_min(0.1)
         if not self.training:
             out.update(raw_mask_logits=logits, raw_visibility_logits=vis)
             logits, vis = resolve_instances(logits, vis, self.threshold)
+            if self.competition:
+                pooled = pool_instances(logits.flatten(0, 1), pixels, resolved=True)
+                states = self.state(
+                    tokens[:, None] + self.lift(pooled).unflatten(0, (b, t)) + time[:, :, None]
+                )
+                out.update(entity_tokens=states, boxes_cxcywh=self.box(states).sigmoid())
         out.update(mask_logits=logits, visibility_logits=vis)
         return out

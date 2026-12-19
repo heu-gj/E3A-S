@@ -82,6 +82,10 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
         for name, source in sources.items()
     }
     for source in source_data.values():
+        if source.get("epic_separate_visor") and source.get("target_annotations"):
+            source["target_sha256"] = hashlib.sha256(
+                Path(source["target_annotations"]).expanduser().read_bytes()
+            ).hexdigest()
         if source.get("epic_verified_frames"):
             source["verified_sha256"] = hashlib.sha256(
                 Path(source["epic_verified_frames"]).expanduser().read_bytes()
@@ -180,6 +184,7 @@ def _comparable_contract(contract):
             comparable["optimization_protocol"]["anticipation"] = {
                 "semantic_weight": 0.0,
                 "semantic_noun_indices": [],
+                "instance_nouns": {},
                 "weak_target_weight": 0.0,
                 "action_weight": legacy_weight,
                 **anticipation,
@@ -273,7 +278,21 @@ def train(
         links = noun_links(category_names, epic_names(config.data.epic_annotations, "noun"))
         positions = {label: i for i, label in enumerate(architecture.noun_labels)}
         indices = [positions.get(links.get(i), -1) for i in range(architecture.entity_num_classes)]
-        if not any(i >= 0 for i in indices):
+        if architecture.instance_competition:
+            # A VISOR class id can have several names. Use the actual instance label
+            # for supervision, and only unambiguous class ids for inference reports.
+            names = {
+                name: name
+                for loader in train_loaders.values()
+                for aliases in getattr(loader.dataset, "category_names", {}).values()
+                for name in aliases
+            }
+            exact = noun_links(names, epic_names(config.data.epic_annotations, "noun"))
+            lookup = {name: positions[label] for name, label in exact.items() if label in positions}
+            config = replace(
+                config, anticipation=replace(config.anticipation, instance_nouns=lookup)
+            )
+        if not any(i >= 0 for i in indices) and not config.anticipation.instance_nouns:
             warnings.warn(
                 "No exact VISOR to EPIC noun links. Object noun loss inactive.", stacklevel=2
             )
@@ -312,6 +331,8 @@ def train(
         if model_metadata(
             replace(
                 previous,
+                instance_competition=architecture.instance_competition,
+                spatial_penalty=architecture.spatial_penalty,
                 mask_quality=architecture.mask_quality,
                 coarse_masks=architecture.coarse_masks,
                 mask_focus=architecture.mask_focus,

@@ -148,28 +148,51 @@ def query_preview(batch, out, t, config, directory, name, stamp):
         target = q if q < len(vis) else None
         record.update(target_slot=target, target_scores=probs.tolist())
 
-    def tile(q, role):
+    if "raw_visibility" in record:
+        resolved = out["mask_logits"][0, t].float().sigmoid()
+        record["resolved_area_fraction"] = (
+            (resolved >= threshold).flatten(1).float().mean(1).tolist()
+        )
+        pairs = np.triu(iou >= 0.7, 1)
+        valid = np.asarray(record["raw_visibility"]) >= config.visibility_threshold
+        valid[:hands] = False
+        record["raw_duplicate_pairs"] = int((pairs & valid[:, None] & valid[None, :]).sum())
+
+    def tile(q, role, filtered):
         label = f"{role} Q{q:02}  vis {scores[q]:.2f}  area {fractions[q]:.1%}"
         if "mask_quality" in record:
             label = f"{role} Q{q:02}  v {scores[q]:.2f}  quality {record['mask_quality'][q]:.2f}"
+        if "raw_visibility" in record:
+            if filtered:
+                label = f"{role} Q{q:02} kept {scores[q]:.2f} area {record['resolved_area_fraction'][q]:.1%}"
+            else:
+                label = (
+                    f"{role} Q{q:02} raw {record['raw_visibility'][q]:.2f} area {fractions[q]:.1%}"
+                )
         if not flags[q]:
             label += "  off"
-        return _tile(rgb, label, prob[q].cpu().numpy(), threshold, flags[q])
+        heat = resolved[q] if filtered else prob[q]
+        return _tile(rgb, label, heat.cpu().numpy(), threshold, flags[q])
 
-    tiles = [_tile(rgb, f"{name}  {stamp}  frame {t + 1}")]
-    if hands == 2:
-        tiles.extend([tile(0, "Left"), tile(1, "Right")])
-    if target is not None:
-        tiles.append(tile(target, "Future"))
-    elif "target_slot" in record:
-        tiles.append(_tile(rgb, "Future target: scene / unlocalized"))
-    while len(tiles) < 4:
-        tiles.append(_tile(rgb, "No dedicated slot", active=False))
-    tiles.extend(tile(q, "Obj") for q in top)
-    while len(tiles) % 4:
-        tiles.append(np.zeros_like(tiles[0]))
-    board = np.vstack([np.hstack(tiles[i : i + 4]) for i in range(0, len(tiles), 4)])
-    for key, image in (("queries", board), ("iou", _matrix(selected, iou))):
+    def board(filtered):
+        tiles = [_tile(rgb, f"{name}  {stamp}  frame {t + 1}")]
+        if hands == 2:
+            tiles.extend([tile(0, "Left", filtered), tile(1, "Right", filtered)])
+        if target is not None:
+            tiles.append(tile(target, "Future", filtered))
+        elif "target_slot" in record:
+            tiles.append(_tile(rgb, "Future target: scene / unlocalized"))
+        while len(tiles) < 4:
+            tiles.append(_tile(rgb, "No dedicated slot", active=False))
+        tiles.extend(tile(q, "Obj", filtered) for q in top)
+        while len(tiles) % 4:
+            tiles.append(np.zeros_like(tiles[0]))
+        return np.vstack([np.hstack(tiles[i : i + 4]) for i in range(0, len(tiles), 4)])
+
+    images = [("queries", board(False)), ("iou", _matrix(selected, iou))]
+    if "raw_visibility" in record:
+        images.append(("resolved", board(True)))
+    for key, image in images:
         ok, encoded = cv2.imencode(
             ".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 94]
         )

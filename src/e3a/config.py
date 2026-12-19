@@ -120,6 +120,8 @@ class ModelConfig:
     multiscale_masks: bool = False
     mask_quality: bool = False
     entity_v2: bool = False
+    instance_competition: bool = False
+    spatial_penalty: float = 0.0
     coarse_masks: bool = False
     mask_focus: float = 0.0
     query_competition: float = 0.0
@@ -138,6 +140,7 @@ class AnticipationConfig:
     noun_weight: float = 1.0
     semantic_weight: float = 0.0
     semantic_noun_indices: list[int] = field(default_factory=list)
+    instance_nouns: dict[str, int] = field(default_factory=dict)
     action_weight: float = 1.0
 
 
