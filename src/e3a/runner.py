@@ -34,7 +34,7 @@ from .models import E3A
 from .preview import Previews
 from .progress import Progress, validation_table
 from .semantics import epic_names, noun_links, training_names
-from .training.backbone import configure_backbone
+from .training.backbone import build_optimizer, configure_backbone
 from .training.loop import EpochResult, parallel_loss, train_epoch
 from .training.sources import SourceBatches, TrainingSource
 
@@ -105,6 +105,11 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
         "freeze_backbone": settings.freeze_backbone,
         "backbone_warmup_epochs": settings.backbone_warmup_epochs,
         "backbone_train_from_layer": settings.backbone_train_from_layer,
+        "freeze_geometry_heads": settings.freeze_geometry_heads,
+        "backbone_checkpointing": settings.backbone_checkpointing,
+        "backbone_lr": settings.backbone_lr,
+        "anticipation_lr": settings.anticipation_lr,
+        "accumulation_steps": settings.accumulation_steps,
         "learning_rate": settings.learning_rate,
         "weight_decay": settings.weight_decay,
         "source_names": list(config.sources),
@@ -149,7 +154,17 @@ def _comparable_contract(contract):
             if mapping.is_file():
                 source = {**source, "root": str(mapping.resolve().parent)}
         sources[name] = source
-    comparable = {"world_size": 1, "epoch_source": None, **contract, "source_data": sources}
+    comparable = {
+        "freeze_geometry_heads": False,
+        "backbone_checkpointing": False,
+        "backbone_lr": None,
+        "anticipation_lr": None,
+        "accumulation_steps": 1,
+        "world_size": 1,
+        "epoch_source": None,
+        **contract,
+        "source_data": sources,
+    }
     if "optimization_protocol" in contract:
         comparable["optimization_protocol"] = {
             "matching": asdict(MatchingConfig()),
@@ -221,6 +236,10 @@ def train(
 ) -> TrainingResult:
     """Optimize a single E3A over source-aware batches and save full architecture metadata."""
     settings = config.training
+    if settings.require_warm_start and resume_from is None and settings.initialize_from is None:
+        raise ValueError("Fine-tuning requires an E3A checkpoint via E3A_INIT or --checkpoint")
+    if settings.accumulation_steps < 1:
+        raise ValueError("accumulation_steps must be positive")
     if settings.preview_every < 0:
         raise ValueError("training.preview_every must be nonnegative")
     if settings.save_every < 0:
@@ -417,10 +436,17 @@ def train(
         del warm
     model.to(device)
     configure_backbone(model, settings, epoch=None)
-    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(
-        parameters, lr=settings.learning_rate, weight_decay=settings.weight_decay
-    )
+    optimizer = build_optimizer(model, settings)
+    if not rank() and settings.log_every:
+        for group in optimizer.param_groups:
+            print(
+                f"{group['name']} parameters={sum(p.numel() for p in group['params']):,} lr={group['lr']:g}",
+                flush=True,
+            )
+        print(
+            f"accumulation={settings.accumulation_steps} checkpointing={settings.backbone_checkpointing} geometry_heads_frozen={settings.freeze_geometry_heads}",
+            flush=True,
+        )
     targets = {
         name: anticipation_targets(source, architecture, namespaces.get(name))
         for name, source in configs.items()
@@ -586,7 +612,7 @@ def train(
             result = EpochResult(**pending_epoch["result"])
         else:
             total = min(len(train_batches), settings.max_batches_per_epoch or len(train_batches))
-            offset = partial["steps"] + partial["skipped"] if partial else 0
+            offset = sum(partial["source_steps"].values()) + partial["skipped"] if partial else 0
             progress = Progress(
                 output_dir,
                 epoch,

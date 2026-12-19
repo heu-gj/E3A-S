@@ -194,6 +194,12 @@ class TrainingConfig:
     freeze_backbone: bool = True
     backbone_warmup_epochs: int | None = None
     backbone_train_from_layer: int | None = None
+    freeze_geometry_heads: bool = False
+    backbone_checkpointing: bool = False
+    backbone_lr: float | None = None
+    anticipation_lr: float | None = None
+    accumulation_steps: int = 1
+    require_warm_start: bool = False
     seed: int = 42
     max_batches_per_epoch: int | None = None
     loss: EntityLossConfig = field(default_factory=EntityLossConfig)

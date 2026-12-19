@@ -134,6 +134,11 @@ def main():
     batch_no = partial.get("steps", result.get("optimizer_steps", 0)) + partial.get(
         "skipped", result.get("skipped_batches", 0) if not partial else 0
     )
+    counters = partial or result
+    if counters.get("source_steps"):
+        batch_no = sum(counters["source_steps"].values()) + counters.get(
+            "skipped", counters.get("skipped_batches", 0)
+        )
     split = "train" if args.fit_steps else "val"
     output = args.output / f"e{epoch:03}_b{batch_no:06}_{split}_{args.index}"
 

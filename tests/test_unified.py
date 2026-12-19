@@ -643,6 +643,43 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
                     in json.loads(archive.read("summary.json"))["epic"]["mask_probe"]["window"]
                 )
                 assert "last_only" in json.loads(archive.read("summary.json"))["epic"]["mask_probe"]
+            if upgrade == "epic_v21":
+                from e3a.checkpoint import load_checkpoint
+
+                ft = load_config(ROOT / "configs", overrides=["experiment=epic_v22"])
+                cfg.training = ft.training
+                cfg.training.initialize_from = tmp_path / "out/last.pt"
+                cfg.output_dir = tmp_path / "finetune"
+                cfg.training.save_every = 2
+                tuned = train(cfg)
+                assert tuned.optimizer_steps == 2
+                previous = load_checkpoint(cfg.training.initialize_from)["model"]
+                saved = load_checkpoint(cfg.output_dir / "last.pt")
+                current = saved["model"]
+                groups = saved["optimizer"]["param_groups"]
+                assert {g["name"]: g["lr"] for g in groups} == {
+                    "entity": 5e-5,
+                    "anticipation": 1e-4,
+                    "backbone": 2e-6,
+                }
+                for prefix in [
+                    "backbone.model.camera_head.",
+                    "backbone.model.dense_head.",
+                    "backbone.model.aggregator.frame_blocks.19.",
+                ]:
+                    tensors = [k for k in current if k.startswith(prefix)]
+                    assert tensors and all(torch.equal(current[k], previous[k]) for k in tensors)
+                for prefix in [
+                    "backbone.model.aggregator.frame_blocks.23.",
+                    "backbone.model.aggregator.inter_frame_blocks.23.",
+                    "entity_head.",
+                    "anticipation_head.",
+                ]:
+                    assert any(
+                        not torch.equal(current[k], previous[k])
+                        for k in current
+                        if k.startswith(prefix)
+                    ), prefix
             if upgrade == "epic_v2":
                 # V2.1 can warm-start from V2 with no manual links or extra weights.
                 cfg.model.instance_competition = True

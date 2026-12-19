@@ -135,7 +135,7 @@ def train_epoch(
                     "source_loss_counts",
                 )
             )
-        batches = loader.from_batch(steps + skipped)
+        batches = loader.from_batch(sum(source_steps.values()) + skipped)
     else:
         source = TrainingSource(
             loader,
@@ -149,8 +149,30 @@ def train_epoch(
     timer = BatchTimer(device, progress) if progress and progress.every else None
     details = {}
 
+    accumulation = config.accumulation_steps
+    if accumulation < 1:
+        raise ValueError("accumulation_steps must be positive")
+    pending = 0
+    save_due = False
+
+    def update():
+        nonlocal pending, steps
+        if not pending:
+            return
+        if pending > 1:
+            for p in optimized_parameters:
+                if p.grad is not None:
+                    p.grad.div_(pending)
+        if inspect_gradients:
+            inspect_gradients(model)
+        nn.utils.clip_grad_norm_(optimized_parameters, max_norm, error_if_nonfinite=True)
+        optimizer.step()
+        steps += 1
+        pending = 0
+
     def report():
-        done = steps + skipped
+        nonlocal save_due
+        done = sum(source_steps.values()) + skipped
         if progress:
             timing = timer.finish(done) if timer else {}
             progress.update(
@@ -163,7 +185,10 @@ def train_epoch(
                 source_steps=source_steps,
                 timing_ms=timing,
             )
-        if snapshot and config.save_every and done % config.save_every == 0 and done < len(loader):
+        if snapshot and config.save_every and done % config.save_every == 0:
+            save_due = True
+        if save_due and not pending and done < len(loader):
+            save_due = False
             snapshot(
                 {
                     "sums": sums,
@@ -186,14 +211,15 @@ def train_epoch(
 
     limit = config.max_batches_per_epoch
     if limit is not None:
-        limit = max(0, limit - steps - skipped)
+        limit = max(0, limit - sum(source_steps.values()) - skipped)
     wait_start = time.perf_counter()
     for source_name, source, batch in islice(batches, limit):
         if timer:
             timer.begin(source_name, wait_start)
         if progress:
             batch = progress.filter(batch)
-        optimizer.zero_grad(set_to_none=True)
+        if not pending:
+            optimizer.zero_grad(set_to_none=True)
         if parallel is not None:
             parallel.module.anchor.grad = None
             objective, batch_sums, batch_counts = parallel(
@@ -243,13 +269,14 @@ def train_epoch(
         objective.backward()
         if timer:
             timer.mark("backward")
-        if inspect_gradients:
-            inspect_gradients(model)
-        nn.utils.clip_grad_norm_(optimized_parameters, max_norm, error_if_nonfinite=True)
-        optimizer.step()
+        # DDP synchronizes each objective because different sources use different heads.
+        pending += 1
+        if pending == accumulation or (
+            progress and sum(source_steps.values()) + skipped + 1 == progress.total
+        ):
+            update()
         if timer:
             timer.mark("update")
-        steps += 1
         # Transfer detached scalar losses in one operation, then reuse for all logs.
         values = dict(
             zip(
@@ -281,6 +308,7 @@ def train_epoch(
         report()
         wait_start = time.perf_counter()
 
+    update()  # Flush a short final group, including an unlabeled tail.
     if not steps:
         raise ValueError("The training epoch has no batch with valid supervision.")
     if weights.get("action_segmentation", 0) > 0 and "action_segmentation" not in counts:

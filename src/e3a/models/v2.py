@@ -41,7 +41,7 @@ def resolve_instances(logits, visibility, threshold=0.5):
     return torch.stack(outputs).view_as(logits), torch.stack(scores).view_as(visibility)
 
 
-def pool_instances(logits, pixels, *, resolved=False):
+def pool_instances(logits, pixels, *, resolved=False, with_support=False):
     """Use only owned foreground for evaluation, soft per-pixel competition for training."""
     flat = logits.flatten(2).float()
     mass = flat.sigmoid()
@@ -52,7 +52,10 @@ def pool_instances(logits, pixels, *, resolved=False):
         mass = mass * flat.softmax(1)
     # Never amplify a near-empty soft prediction to a full-feature average.
     weights = mass / mass.sum(-1, keepdim=True).clamp_min(1e-8 if resolved else 1.0)
-    return weights.to(pixels) @ pixels.flatten(2).transpose(1, 2)
+    pooled = weights.to(pixels) @ pixels.flatten(2).transpose(1, 2)
+    if with_support:
+        return pooled, mass.detach().amax(2)
+    return pooled
 
 
 @torch.no_grad()
@@ -113,17 +116,21 @@ class WindowDecoder(nn.Module):
         )
         q = queries.expand(b, -1, -1)
         masks = []
+        memories = {}
         for layer, stride in zip(self.layers, (8, 4, 2, 4), strict=True):
-            level = F.avg_pool2d(pixels, stride, ceil_mode=True)
-            h, w = level.shape[-2:]
-            y, x = torch.meshgrid(
-                torch.linspace(-1, 1, h, device=q.device),
-                torch.linspace(-1, 1, w, device=q.device),
-                indexing="ij",
-            )
-            pos = self.position(torch.stack((x, y), -1).flatten(0, 1))
-            memory = self.lift(level.flatten(2).transpose(1, 2)).unflatten(0, (b, t))
-            memory = memory + pos + time[:, :, None]
+            if stride not in memories:
+                level = F.avg_pool2d(pixels, stride, ceil_mode=True)
+                h, w = level.shape[-2:]
+                y, x = torch.meshgrid(
+                    torch.linspace(-1, 1, h, device=q.device),
+                    torch.linspace(-1, 1, w, device=q.device),
+                    indexing="ij",
+                )
+                pos = self.position(torch.stack((x, y), -1).flatten(0, 1))
+                memory = self.lift(level.flatten(2).transpose(1, 2)).unflatten(0, (b, t))
+                memory = memory + pos + time[:, :, None]
+                memories[stride] = (memory, h, w)
+            memory, h, w = memories[stride]
             bias = None
             if masks:
                 prev = F.adaptive_avg_pool2d(masks[-1].detach(), (h, w))
@@ -152,7 +159,7 @@ class WindowDecoder(nn.Module):
                 cost = spatial_cost(masks[-2], xyz, valid, depth)
             low = low - self.spatial_penalty * cost
         if self.competition:
-            pooled = pool_instances(low, pixels)
+            pooled, support = pool_instances(low, pixels, with_support=True)
         else:
             weights = F.normalize(low.flatten(2).sigmoid(), p=1, dim=-1)
             pooled = weights @ pixels.flatten(2).transpose(1, 2)
@@ -175,7 +182,7 @@ class WindowDecoder(nn.Module):
             # Attenuate unsupported slots for anticipation only. Keep visibility
             # supervision and matching independent of this detached estimate.
             with torch.no_grad():
-                support = (low.sigmoid() * low.softmax(1)).flatten(2).amax(2).unflatten(0, (b, t))
+                support = support.unflatten(0, (b, t))
                 support[:, :, :2] = 1
                 out["forecast_support"] = support.clamp_min(0.1)
         if not self.training:
