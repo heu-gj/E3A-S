@@ -4,7 +4,7 @@ from torch import Tensor
 from torch.nn import functional as F
 from torchvision.ops import box_convert, generalized_box_iou
 
-from ..config import EntityLossConfig
+from ..config import EntityLossConfig, MatchingConfig
 from ..data.entity_targets import EntityTargets
 
 
@@ -12,7 +12,7 @@ from ..data.entity_targets import EntityTargets
 def match_entities(
     prediction: dict[str, Tensor],
     targets: EntityTargets,
-    weights: EntityLossConfig,
+    weights: EntityLossConfig | MatchingConfig,
     reserved: tuple[Tensor, Tensor] | None = None,
     *,
     frame_local: bool = False,

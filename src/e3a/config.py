@@ -86,6 +86,7 @@ class GeometryConfig:
     use_registered_depth: bool = False
     entity_center_weight: float = 1.0
     min_motion_mask_area_ratio: float = 0.8
+    soft_mask_training: bool = False
 
 
 @dataclass
@@ -116,6 +117,8 @@ class ModelConfig:
     backbone_embed_dim: int = 1024
     refine_masks: bool = False
     compact_relations: bool = False
+    multiscale_masks: bool = False
+    mask_quality: bool = False
 
 
 @dataclass
@@ -150,6 +153,18 @@ class EntityLossConfig:
     entity_no_object: float = 0.0
     duplicate: float = 0.0
     entity_category: float = 1.0
+    mask_quality: float = 0.0
+    redundant_mask: float = 0.0
+
+
+@dataclass
+class MatchingConfig:
+    independent: bool = False
+    mask_bce: float = 1.0
+    mask_dice: float = 1.0
+    box_l1: float = 5.0
+    box_giou: float = 2.0
+    visibility: float = 1.0
 
 
 @dataclass
@@ -169,6 +184,8 @@ class TrainingConfig:
     seed: int = 42
     max_batches_per_epoch: int | None = None
     loss: EntityLossConfig = field(default_factory=EntityLossConfig)
+    matching: MatchingConfig = field(default_factory=MatchingConfig)
+    initialize_from: Path | None = None
 
 
 @dataclass
@@ -177,6 +194,8 @@ class EvaluationConfig:
     mask_threshold: float = 0.5
     iou_threshold: float = 0.5
     max_batches: int | None = None
+    action_probes: bool = False
+    min_mask_score: float = 0.0
 
 
 @dataclass

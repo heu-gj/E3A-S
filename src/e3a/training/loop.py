@@ -56,6 +56,7 @@ def train_epoch(
     previews=None,
     quick=None,
     inspect_gradients=None,
+    inspect_components=None,
     partial=None,
 ) -> EpochResult:
     model.train()
@@ -93,6 +94,10 @@ def train_epoch(
             }
         )
         weights["registered_centers"] = geometry_config.entity_center_weight
+    if config.matching.independent and any(
+        not math.isfinite(v) or v < 0 for v in vars(config.matching).values()
+    ):
+        raise ValueError("Matching costs must be finite and nonnegative")
     if any(not math.isfinite(weight) or weight < 0 for weight in weights.values()):
         raise ValueError("Loss weights must be finite and nonnegative.")
     if config.max_grad_norm is not None and (
@@ -207,6 +212,13 @@ def train_epoch(
             objective = sum(
                 weights[name] * value / batch_counts[name] for name, value in batch_sums.items()
             )
+            if inspect_components:
+                inspect_components(
+                    {
+                        name: weights[name] * value / batch_counts[name]
+                        for name, value in batch_sums.items()
+                    }
+                )
         if timer:
             timer.mark("loss")
         if not batch_counts:
@@ -324,6 +336,7 @@ def _batch_losses(
             predictions,
             window["annotations"],
             config.loss,
+            matching=config.matching if config.matching.independent else None,
             future_events=events,
             future_config=anticipation_config,
             earlier=earlier if memory_config is not None else None,

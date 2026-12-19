@@ -565,13 +565,39 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         ]
         monkeypatch.setattr("sys.argv", argv)
         runpy.run_path(str(ROOT / "tools/inspect_queries.py"), run_name="__main__")
-        monkeypatch.setattr("sys.argv", argv + ["--source", "entity", "--fit-steps", "2"])
+        monkeypatch.setattr(
+            "sys.argv", argv + ["--source", "entity", "--fit-steps", "2", "--component-grads"]
+        )
         runpy.run_path(str(ROOT / "tools/inspect_queries.py"), run_name="__main__")
         row = json.loads(
             next((tmp_path / "probe").rglob("entity_fit.jsonl")).read_text().splitlines()[-1]
         )
         assert row["preclip_grad_l2"]["entity_head.mask_embedding"] > 0
         assert "best_raw_iou" in row["final"]
+        upgraded = load_config(ROOT / "configs", overrides=["experiment=epic_quality"])
+        cfg.model.multiscale_masks = True
+        cfg.model.mask_quality = True
+        cfg.model.geometry.soft_mask_training = True
+        cfg.training.loss = upgraded.training.loss
+        cfg.training.matching = upgraded.training.matching
+        cfg.evaluation = upgraded.evaluation
+        cfg.training.initialize_from = tmp_path / "out/last.pt"
+        cfg.output_dir = tmp_path / "quality"
+        improved = train(cfg)
+        assert improved.optimizer_steps == 4
+        assert "before_quality_mask_recall75" in improved.validations["visor"].metrics
+        assert improved.validations["epic"].metrics["scene_top1_rate"] is not None
+        assert (
+            json.loads(
+                next((tmp_path / "probe").rglob("entity_fit.jsonl")).read_text().splitlines()[0]
+            )["weighted_query_grad_l2"]["mask_dice"]
+            > 0
+        )
+        assert improved.epochs[0].source_loss_counts["entity"]["mask_quality"] == 1
+        assert improved.epochs[0].source_loss_counts["visor"]["mask_quality"] == 2
+        assert "mask_scores" in json.loads(
+            (tmp_path / "quality/previews/visor_queries_latest.json").read_text()
+        )
     assert counts["entity"]["mask_dice"] == 1
     assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
     assert counts["epic"]["future_action"] == (2 if three else 1)

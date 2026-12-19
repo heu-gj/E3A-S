@@ -83,18 +83,28 @@ def compute_entity_loss(
     annotations: dict,
     weights: EntityLossConfig,
     *,
+    matching=None,
     future_events: Sequence[FutureEvent | None] | None = None,
     future_config: AnticipationConfig | None = None,
     earlier: EntityLoss | None = None,
     verb_indices: tuple[int, ...] | None = None,
     forecast_slots_valid: Tensor | None = None,
 ) -> EntityLoss:
+    costs = matching if matching is not None else weights
     visibility_logits = predictions["visibility_logits"].float()
     zero = visibility_logits.sum() * 0
     sums = {
         field.name: zero
         for field in fields(weights)
-        if field.name not in {"contact", "entity_category", "duplicate", "entity_no_object"}
+        if field.name
+        not in {
+            "contact",
+            "entity_category",
+            "duplicate",
+            "entity_no_object",
+            "redundant_mask",
+            "mask_quality",
+        }
     }
     matched_count = visibility_count = 0
     future_sums: dict[str, Tensor] = {}
@@ -151,7 +161,7 @@ def compute_entity_loss(
         slots, tracks = match_entities(
             clip,
             targets,
-            weights,
+            costs,
             reserved=reserved,
             num_hands=num_hands,
             hand_ids=hand_ids,
@@ -211,7 +221,7 @@ def compute_entity_loss(
                 forecast_slots, forecast_tracks = match_entities(
                     clip,
                     forecast_targets,
-                    weights,
+                    costs,
                     reserved=reserved,
                     num_hands=num_hands,
                     slot_valid=forecast_slots_valid[index]
@@ -281,10 +291,17 @@ def compute_entity_loss(
         if "exhaustive_objects" in annotations:
             complete = annotations["exhaustive_objects"][index].to(visibility.device)
             known[:, num_hands:] |= (targets.available & complete)[:, None]
-        # Single-image EntitySeg only. A prediction on unknown content may be
-        # real. Penalize empty predictions and redundant slots on annotated objects.
+        # Unlabeled content can be real. Only EntitySeg treats empty slots as negatives.
         object_only = annotations.get("object_slots_only")
-        if weights.entity_no_object and object_only is not None and bool(object_only[index]):
+        dense_objects = object_only is not None and bool(object_only[index])
+        sparse_objects = (
+            hand_ids is not None and frame_local is not None and bool(frame_local[index])
+        )
+        # With conservative suppression enabled, extend supervision to VISOR
+        # only for fragments contained in known, matched object regions.
+        if (weights.entity_no_object and dense_objects) or (
+            weights.redundant_mask and (dense_objects or sparse_objects)
+        ):
             for t in targets.visible.any(dim=1).nonzero(as_tuple=True)[0].tolist():
                 free = (~known[t, num_hands:]).nonzero(as_tuple=True)[0] + num_hands
                 if not free.numel():
@@ -292,9 +309,28 @@ def compute_entity_loss(
                 with torch.no_grad():
                     pred = clip["mask_logits"][t, free] > 0
                     support = targets.masks[t].any(0)
+                    if weights.redundant_mask:
+                        selected = matches[frames == t]
+                        selected = selected[slots[selected] >= num_hands]
+                        support = targets.masks[t, tracks[selected]].any(0)
                     area = pred.sum((-2, -1))
                     safe = (pred & support).sum((-2, -1)) * 5 >= area * 4
-                if safe.any():
+                    if not dense_objects:
+                        safe &= area > 0
+                if weights.redundant_mask and safe.any():
+                    # Direct gradient only on confidently redundant foreground,
+                    # never on unknown pixels, padding, or the matched query.
+                    conflict = pred[safe] & support
+                    selected_logits = clip["mask_logits"][t, free[safe]].float()
+                    key = "redundant_mask"
+                    valid_count = int(conflict.any(dim=(-2, -1)).sum())
+                    if valid_count:
+                        per_slot = F.softplus(selected_logits).masked_fill(~conflict, 0).sum(
+                            (-2, -1)
+                        ) / conflict.sum((-2, -1)).clamp_min(1)
+                        future_sums[key] = future_sums.get(key, zero) + per_slot.sum()
+                        future_counts[key] = future_counts.get(key, 0) + valid_count
+                if weights.entity_no_object and safe.any():
                     key = "entity_no_object"
                     future_sums[key] = (
                         future_sums.get(key, zero) + F.softplus(visibility[t, free[safe]]).sum()
@@ -351,6 +387,19 @@ def compute_entity_loss(
                 key = "entity_category"
                 future_sums[key] = future_sums.get(key, zero) + loss
                 future_counts[key] = future_counts.get(key, 0) + int(labeled.sum())
+        if weights.mask_quality:
+            score = (
+                predictions["mask_quality_logits"][index, frames, slots[matches]].float().sigmoid()
+            )
+            with torch.no_grad():
+                binary = (mask_logits >= 0) & valid
+                truth = masks.bool() & valid
+                iou = (binary & truth).sum((-2, -1)) / (binary | truth).sum((-2, -1)).clamp_min(1)
+            key = "mask_quality"
+            future_sums[key] = future_sums.get(key, zero) + F.smooth_l1_loss(
+                score, iou, beta=0.2, reduction="sum"
+            )
+            future_counts[key] = future_counts.get(key, 0) + len(score)
         bce = F.binary_cross_entropy_with_logits(mask_logits, masks, reduction="none")
         if weights.mask_boundary:
             sums["mask_boundary"] = sums["mask_boundary"] + boundary_loss(bce, masks, valid).sum()
@@ -383,7 +432,14 @@ def compute_entity_loss(
             total = total + components[name] * getattr(
                 future_config, name.removeprefix("future_") + "_weight"
             )
-        elif name in {"contact", "entity_category", "duplicate", "entity_no_object"}:
+        elif name in {
+            "contact",
+            "entity_category",
+            "duplicate",
+            "entity_no_object",
+            "redundant_mask",
+            "mask_quality",
+        }:
             total = total + getattr(weights, name) * components[name]
     return EntityLoss(
         total,

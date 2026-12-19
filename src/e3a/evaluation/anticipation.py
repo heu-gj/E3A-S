@@ -118,6 +118,15 @@ class AnticipationMetrics:
     target_hits: int = 0
     target_top1_hits: int = 0
     target_top5_hits: int = 0
+    scene_hits: int = 0
+    probe_examples: Counter = field(default_factory=Counter)
+    object_hits: Counter = field(default_factory=Counter)
+    shuffled_examples: Counter = field(default_factory=Counter)
+    shuffled_hits: Counter = field(default_factory=Counter)
+    paired_hits: Counter = field(default_factory=Counter)
+    entropy_sum: float = 0.0
+    scene_sum: float = 0.0
+
     verb_examples: Counter = field(default_factory=Counter)
     verb_top5_hits: Counter = field(default_factory=Counter)
     unseen_verbs: int = 0
@@ -131,6 +140,20 @@ class AnticipationMetrics:
     verified_multi_candidate_matched: int = 0
     verified_multi_candidate_unlocalized: int = 0
     verified_visibility: dict[str, Counter] = field(default_factory=dict)
+
+    def probe(self, event, forecast, no_scene, shuffled, stats):
+        if not event.occurs or event.verb_label is None or event.noun_label is None:
+            return
+        pair = (event.verb_label, event.noun_label)
+        self.probe_examples[pair] += 1
+        self.scene_hits += int(stats[0])
+        self.scene_sum += stats[1]
+        self.entropy_sum += stats[2]
+        self.object_hits[pair] += no_scene is not None and pair in no_scene.top_actions
+        if shuffled is not None:
+            self.shuffled_examples[pair] += 1
+            self.shuffled_hits[pair] += pair in shuffled.top_actions
+            self.paired_hits[pair] += pair in forecast.top_actions
 
     def update(
         self,
@@ -223,7 +246,15 @@ class AnticipationMetrics:
 
     def compute(self) -> dict[str, int | float | None]:
         all_verbs = self.verbs + self.unseen_verbs
+        n = sum(self.probe_examples.values())
         metrics = {
+            "scene_top1_rate": self.scene_hits / n if n else None,
+            "scene_mean_probability": self.scene_sum / n if n else None,
+            "target_entropy_nats": self.entropy_sum / n if n else None,
+            "object_only_action_r5": _macro_recall(self.probe_examples, self.object_hits),
+            "paired_action_r5": _macro_recall(self.shuffled_examples, self.paired_hits),
+            "shuffled_object_action_r5": _macro_recall(self.shuffled_examples, self.shuffled_hits),
+            "shuffled_count": sum(self.shuffled_examples.values()),
             "future_event_count": self.events,
             "future_event_accuracy": self.event_hits / self.events if self.events else None,
             "future_verb_count": self.verbs,

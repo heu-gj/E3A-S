@@ -9,6 +9,7 @@ from torch.nn import functional as F
 
 from .artifacts import atomic_output
 from .data.video import Letterbox
+from .evaluation.mask_scores import composite, mask_scores
 
 
 def _text(image, text, x, y, size=0.49, color=(225, 232, 244)):
@@ -63,10 +64,8 @@ def _write(directory, name, stamp, ext, data):
 @torch.inference_mode()
 def query_preview(batch, out, t, config, directory, name, stamp):
     rgb = batch["rgb"][0, t].permute(1, 2, 0).mul(255).round().clamp(0, 255).byte().cpu().numpy()
-    vis = out["visibility_logits"][0, t].float().sigmoid()
-    active = vis >= config.visibility_threshold
-    if "entity_observed" in out:
-        active &= out["entity_observed"][0, t]
+    visible, gates, ranking = mask_scores(out, config)
+    vis, active, rank = visible[0, t], gates[0, t], ranking[0, t]
     hands = out["hand_visible"].shape[-1] if "hand_visible" in out else 0
     annotations = batch["annotations"]
     if "object_slots_only" in annotations and bool(annotations["object_slots_only"][0]):
@@ -79,7 +78,8 @@ def query_preview(batch, out, t, config, directory, name, stamp):
     iou = (cross / (areas[:, None] + areas - cross).clamp_min(1)).cpu().numpy()
     ids = list(range(hands, len(vis)))
     scores = vis.cpu().tolist()
-    top = sorted(ids, key=lambda q: -scores[q])[:16]
+    ranks = rank.tolist() if "mask_quality_logits" in out else scores
+    top = sorted(ids, key=lambda q: -ranks[q])[:16]
     selected = list(range(hands)) + top
     flags = active.cpu().tolist()
     fractions = (areas / masks.shape[1]).cpu().tolist()
@@ -95,6 +95,9 @@ def query_preview(batch, out, t, config, directory, name, stamp):
         "hand_count": hands,
         "pair_iou": iou.tolist(),
     }
+    if "mask_quality_logits" in out:
+        record["mask_quality"] = out["mask_quality_logits"][0, t].float().sigmoid().tolist()
+        record["mask_scores"] = ranks
     if "sample_id" in batch:
         record["sample"] = str(batch["sample_id"][0])
     if "entity_tokens" in out:
@@ -109,10 +112,10 @@ def query_preview(batch, out, t, config, directory, name, stamp):
         # Per-target best overlap before and after gating. Not a one-to-one evaluation.
         if len(objects):
             hits = []
-            composite = []
-            score, winner = prob.flatten(1).masked_fill(~active[:, None], -1).max(0)
+            merged = []
+            winner = composite(prob, active, rank, threshold).flatten() - 1
             # Reconstruct the exact winner-takes-pixel image from preview.render.
-            winner = winner.masked_fill((score < threshold) | ~valid, len(vis))
+            winner = winner.masked_fill((winner < 0) | ~valid, len(vis))
             counts = torch.bincount(winner, minlength=len(vis) + 1)[:-1]
             support = (masks @ valid.float())[:, None]
             for chunk in objects.split(16):
@@ -122,7 +125,7 @@ def query_preview(batch, out, t, config, directory, name, stamp):
                 joined = torch.zeros((len(chunk), len(vis) + 1), device=prob.device)
                 joined.scatter_add_(1, winner.expand(len(chunk), -1), truth.float())
                 joined = joined[:, :-1]
-                composite.append(
+                merged.append(
                     (joined / (counts + truth.sum(1, keepdim=True) - joined).clamp_min(1)).amax(1)
                 )
                 hits.append(inter / union.clamp_min(1))
@@ -131,7 +134,7 @@ def query_preview(batch, out, t, config, directory, name, stamp):
                 overlaps[:hands] = 0
             record.update(
                 gt_ids=objects.tolist(),
-                best_composite_iou=torch.cat(composite).tolist(),
+                best_composite_iou=torch.cat(merged).tolist(),
                 best_raw_iou=overlaps.amax(0).tolist(),
                 best_active_iou=(overlaps * active[:, None]).amax(0).tolist(),
             )
@@ -144,6 +147,8 @@ def query_preview(batch, out, t, config, directory, name, stamp):
 
     def tile(q, role):
         label = f"{role} Q{q:02}  vis {scores[q]:.2f}  area {fractions[q]:.1%}"
+        if "mask_quality" in record:
+            label = f"{role} Q{q:02}  v {scores[q]:.2f}  quality {record['mask_quality'][q]:.2f}"
         if not flags[q]:
             label += "  off"
         return _tile(rgb, label, prob[q].cpu().numpy(), threshold, flags[q])

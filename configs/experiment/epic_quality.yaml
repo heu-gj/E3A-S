@@ -1,0 +1,33 @@
+# @package _global_
+defaults:
+  - epic_three
+  - _self_
+
+model:
+  multiscale_masks: true
+  mask_quality: true
+  geometry:
+    soft_mask_training: true
+training:
+  initialize_from: ${oc.env:E3A_INIT,null}
+  matching:
+    independent: true
+    mask_bce: 2.0
+    mask_dice: 3.0
+    box_l1: 2.0
+    box_giou: 1.0
+    visibility: 1.0
+  loss:
+    mask_bce: 2.0
+    mask_dice: 3.0
+    mask_boundary: 1.0
+    box_l1: 2.0
+    box_giou: 1.0
+    entity_no_object: 1.0
+    duplicate: 0.3
+    redundant_mask: 0.1
+    mask_quality: 1.0
+evaluation:
+  action_probes: true
+  min_mask_score: 0.15
+output_dir: outputs/epic_quality

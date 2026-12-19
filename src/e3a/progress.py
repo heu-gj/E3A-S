@@ -102,6 +102,9 @@ class Progress:
                 "mask_bce": "Mask",
                 "mask_dice": "Dice",
                 "mask_boundary": "Edge",
+                "mask_quality": "Quality",
+                "redundant_mask": "Overlap",
+                "duplicate": "Dup",
                 "entity_no_object": "NoObj",
                 "visibility": "Vis",
                 "contact": "Contact",
@@ -202,6 +205,11 @@ def validation_table(results):
                 + f"  Contacts matched {m.get('contact_matched', 0)}/{m.get('contact_labels', 0)}",
                 flush=True,
             )
+        if m.get("before_quality_mask_recall75") is not None:
+            print(
+                f"  Before quality filter: ActiveQ {m['before_quality_active_queries_per_labeled_frame']:.2f}  Masks@75 {m['before_quality_mask_recall75']:.2%}",
+                flush=True,
+            )
         if "future_action_top5_macro_recall" in m:
             action = {
                 "Verb@1": "future_verb_accuracy_all",
@@ -209,6 +217,15 @@ def validation_table(results):
                 "NounR5": "future_noun_top5_macro_recall",
                 "ActionR5": "future_action_top5_macro_recall",
             }
+            if m.get("scene_top1_rate") is not None:
+                action.update(
+                    {
+                        "Scene@1": "scene_top1_rate",
+                        "NoSceneR5": "object_only_action_r5",
+                        "PairedR5": "paired_action_r5",
+                        "SwapR5": "shuffled_object_action_r5",
+                    }
+                )
             print(
                 "  Anticipation  "
                 + "  ".join(

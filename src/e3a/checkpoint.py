@@ -42,6 +42,8 @@ def checkpoint_model_config(config: ModelConfig, saved: dict) -> ModelConfig:
         forecast_align_slots=False,
         forecast_pair_motion=False,
         refine_masks=False,
+        multiscale_masks=False,
+        mask_quality=False,
         compact_relations=False,
         memory=MemoryConfig(**saved.get("memory", {})),
         geometry=GeometryConfig(**saved.get("geometry", {})),

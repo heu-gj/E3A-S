@@ -94,7 +94,11 @@ class E3A(nn.Module):
             }
         )
         self.entity_head = EntityHead(
-            config.entity_dim, self.backbone.pixel_dim, refine=config.refine_masks
+            config.entity_dim,
+            self.backbone.pixel_dim,
+            refine=config.refine_masks,
+            token_dim=self.backbone.token_dim if config.multiscale_masks else None,
+            quality=config.mask_quality,
         )
         self.entity_classifier = (
             nn.Linear(config.entity_dim, config.entity_num_classes)
@@ -243,7 +247,8 @@ class E3A(nn.Module):
         previous = None
         geometry_context = None
         grid = None
-        if geometry.enabled:
+        mask_grid = None
+        if geometry.enabled or self.config.multiscale_masks:
             grid = tuple(size // self.backbone.patch_size for size in rgb.shape[-2:])
         if memory_update is not None:
             initial_queries = self.entity_queries.expand(rgb.shape[0], -1, -1)
@@ -271,8 +276,10 @@ class E3A(nn.Module):
                 )
 
         def interact(layer: int, tokens: Tensor, patch_token_start: int) -> Tensor:
-            nonlocal entities, patches, coarse, coarse_alignment
+            nonlocal entities, patches, coarse, coarse_alignment, mask_grid
             if layer == 11:
+                if self.config.multiscale_masks:
+                    mask_grid = tokens[:, :, patch_token_start:].flatten(0, 1).unflatten(1, grid)
                 if memory_update is not None:
                     patches = memory_update.patch_features(tokens[:, :, patch_token_start:])
                 if self.coarse_geometry is not None:
@@ -307,7 +314,11 @@ class E3A(nn.Module):
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
         predictions["entity_tokens"] = entities
-        predictions.update(self.entity_head(entities, dense_features, rgb.shape[-2:], rgb=rgb))
+        predictions.update(
+            self.entity_head(
+                entities, dense_features, rgb.shape[-2:], rgb=rgb, patch_grid=mask_grid
+            )
+        )
         if hands := self.config.num_hand_queries:
             predictions["hand_visible"] = (
                 predictions["visibility_logits"][:, :, :hands].sigmoid()
@@ -331,7 +342,10 @@ class E3A(nn.Module):
             if coarse is None:
                 raise RuntimeError("Coarse geometry requires VGGT-Ω layer 11 tokens.")
             predictions.update(coarse)
-            measure_entities(predictions, geometry)
+            if self.training and geometry.soft_mask_training:
+                measure_entities(predictions, geometry, soft=True)
+            else:
+                measure_entities(predictions, geometry)
             if memory is not None and geometry.align_windows:
                 fine, valid = fine_patch_points(predictions, grid)
                 static = background_patches(predictions, grid, geometry.foreground_threshold)

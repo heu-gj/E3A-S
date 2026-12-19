@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -78,7 +79,14 @@ def main():
     p.add_argument(
         "--fit-steps", type=int, default=0, help="Use train split only; never modifies checkpoint"
     )
+    p.add_argument(
+        "--component-grads",
+        action="store_true",
+        help="First fit step only: weighted loss gradients on shared queries",
+    )
     args = p.parse_args()
+    if args.component_grads and not args.fit_steps:
+        p.error("--component-grads requires --fit-steps")
     if args.index < 0 or args.fit_steps < 0 or (args.fit_steps and args.source == "all"):
         p.error("Use nonnegative index and steps; select one source for fitting.")
     device = torch.device(args.device)
@@ -87,6 +95,11 @@ def main():
     )
     saved = load_checkpoint(args.checkpoint)
     contract = saved.get("training_contract", {})
+    protocol = contract.get("optimization_protocol", {})
+    cfg.training.loss = replace(cfg.training.loss, **protocol.get("loss", {}))
+    cfg.training.matching = replace(cfg.training.matching, **protocol.get("matching", {}))
+    cfg.evaluation = replace(cfg.evaluation, **protocol.get("evaluation", {}))
+    cfg.anticipation = replace(cfg.anticipation, **protocol.get("anticipation", {}))
     arch = checkpoint_model_config(cfg.model, saved)
     arch.backbone_autocast = device.type == "cuda" and arch.backbone_autocast
     model = E3A(arch)
@@ -145,6 +158,19 @@ def main():
             for i in range(1, args.fit_steps + 1):
                 grads = {}
                 log = i == 1 or i % 10 == 0 or i == args.fit_steps
+                component_norms = {}
+
+                def measure(components, norms=component_norms):
+                    for name, loss in components.items():
+                        grad = (
+                            torch.autograd.grad(
+                                loss, model.entity_queries, retain_graph=True, allow_unused=True
+                            )[0]
+                            if loss.requires_grad
+                            else None
+                        )
+                        norms[name] = None if grad is None else float(grad.detach().float().norm())
+
                 result = train_epoch(
                     model,
                     [batch],
@@ -153,6 +179,7 @@ def main():
                     device,
                     anticipation_targets=targets,
                     anticipation_config=cfg.anticipation,
+                    inspect_components=measure if args.component_grads and i == 1 else None,
                     use_memory=False,
                     registered_depth=False,
                     inspect_gradients=(lambda m, grads=grads: grads.update(gradient_norms(m)))
@@ -160,6 +187,9 @@ def main():
                     else None,
                 )
                 record = {"step": i, "losses": result.losses}
+                if component_norms:
+                    record["weighted_query_grad_l2"] = component_norms
+                    print("Weighted query gradients", component_norms, flush=True)
                 if log:
                     record["preclip_grad_l2"] = grads
                     print(i, result.losses["total"], grads, flush=True)

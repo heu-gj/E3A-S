@@ -13,6 +13,7 @@ from .artifacts import atomic_output
 from .data.collate import collate_windows
 from .data.video import Letterbox
 from .evaluation.anticipation import decode_forecasts
+from .evaluation.mask_scores import composite, mask_scores
 from .models.episode import forward_window
 from .query_preview import query_preview
 
@@ -61,16 +62,13 @@ def render(model, example, device, config, label, *, queries=None):
     outputs, _ = forward_window(model, batch, device, use_memory=False, segment_actions=False)
     if queries:
         query_preview(batch, outputs, t, config, *queries)
-    active = outputs["visibility_logits"][0, t].float().sigmoid() >= config.visibility_threshold
-    if "entity_observed" in outputs:
-        active &= outputs["entity_observed"][0, t]
+    _, gates, ranking = mask_scores(outputs, config)
+    active = gates[0, t]
     if "object_slots_only" in batch["annotations"] and "hand_visible" in outputs:
         active[: outputs["hand_visible"].shape[-1]] = False
     # Display the strongest passing slot at overlapping pixels.
     prob = outputs["mask_logits"][0, t].float().sigmoid()
-    prob[~active] = -1
-    values, ids = prob.max(0)
-    pred = torch.where(values >= config.mask_threshold, ids + 1, 0).cpu().numpy()
+    pred = composite(prob, active, ranking[0, t], config.mask_threshold).cpu().numpy()
     gt = batch["annotations"]["instance_map"][0, t].numpy()
     rgb = batch["rgb"][0, t].permute(1, 2, 0).mul(255).round().clamp(0, 255).byte().numpy().copy()
     return np.concatenate(

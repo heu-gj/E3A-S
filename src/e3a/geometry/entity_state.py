@@ -70,7 +70,9 @@ def _point_map(predictions: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
     return points, valid
 
 
-def _mask_weights(logits: Tensor, valid: Tensor, threshold: float) -> tuple[Tensor, Tensor]:
+def _mask_weights(
+    logits: Tensor, valid: Tensor, threshold: float, *, soft=False
+) -> tuple[Tensor, Tensor]:
     probs = logits.float().sigmoid()
     support = probs >= threshold
     support.logical_and_(valid.unsqueeze(2))
@@ -78,17 +80,26 @@ def _mask_weights(logits: Tensor, valid: Tensor, threshold: float) -> tuple[Tens
     dtype = torch.int32 if support.shape[-1] * support.shape[-2] <= 2**31 - 1 else torch.int64
     area = support.sum(dim=(-2, -1), dtype=dtype).long()
     # Sigmoid backward needs its output, so only reuse this scratch buffer without gradients.
-    if probs.requires_grad:
+    if soft:
+        # Suppress diffuse background while preserving gradients below threshold.
+        weights = probs.pow(4).masked_fill(~valid.unsqueeze(2), 0)
+    elif probs.requires_grad:
         weights = probs.masked_fill(~support, 0)
     else:
         weights = probs.masked_fill_(support.logical_not_(), 0)
     return weights.flatten(-2), area
 
 
-def measure_entities(predictions: dict[str, Tensor], config: GeometryConfig) -> None:
+def measure_entities(predictions: dict[str, Tensor], config: GeometryConfig, *, soft=False) -> None:
     points, valid = _point_map(predictions)
-    weights, area = _mask_weights(predictions["mask_logits"], valid, config.mask_threshold)
+    weights, area = (
+        _mask_weights(predictions["mask_logits"], valid, config.mask_threshold, soft=True)
+        if soft
+        else _mask_weights(predictions["mask_logits"], valid, config.mask_threshold)
+    )
     centers, visible, variance = _moments(points, valid, weights)
+    if soft:
+        visible &= area > 0
     visible &= predictions["visibility_logits"].sigmoid() >= config.visibility_threshold
     predictions.update(
         entity_centers_3d=centers.masked_fill(~visible[..., None], 0),

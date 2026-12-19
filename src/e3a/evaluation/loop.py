@@ -16,6 +16,7 @@ from ..distributed import merge_metrics
 from ..models.episode import forecast_slot_valid, forward_window, remember_frame_ids
 from .action_segmentation import ActionSegmentationEvaluator
 from .anticipation import AnticipationMetrics, decode_forecasts
+from .mask_scores import mask_scores
 from .metrics import (
     ContactMetrics,
     CrossViewMetrics,
@@ -34,11 +35,47 @@ class EvaluationResult:
     segmentation_submission_path: Path | None = None
 
 
+def _action_probes(model, out, targets):
+    """Remove the scene candidate, or exchange post-relation objects across clips."""
+    logits = out["future_target_logits"].float()
+    probs = logits.softmax(-1)
+    stats = torch.stack(
+        (
+            (logits.argmax(-1) == logits.size(-1) - 1).float(),
+            probs[:, -1],
+            -torch.special.xlogy(probs, probs).sum(-1),
+        ),
+        1,
+    ).tolist()
+
+    def decode(pred):
+        return decode_forecasts(
+            pred, model.action_labels, targets.valid_indices, tuple(targets.nouns)
+        )
+
+    keep = logits[:, :-1].isfinite().any(-1)
+    object_logits = logits.clone()
+    object_logits[keep, -1] = -torch.inf
+    objects = decode({**out, "future_target_logits": object_logits})
+    # An empty object set is a miss, never score the fallback scene.
+    objects = [f if ok else None for ok, f in zip(keep.tolist(), objects, strict=True)]
+    swapped = [None] * len(stats)
+    if len(stats) > 1:
+        hands = model.config.num_hand_queries
+
+        def exchange(x):
+            return torch.cat((x[:, :, :hands], x[:, :, hands:].roll(1, 0)), 2)
+
+        swapped = decode(
+            model.anticipation_head(
+                exchange(out["entity_relation_features"]), exchange(out["visibility_logits"])
+            )
+        )
+    return list(zip(objects, swapped, stats, strict=True))
+
+
 def _detected_masks(outputs, config):
-    scores = outputs["visibility_logits"].float().sigmoid()
-    detected = scores >= config.visibility_threshold
-    if "entity_observed" in outputs:
-        detected &= outputs["entity_observed"]
+    scores, detected, _ = mask_scores(outputs, config)
     masks = outputs["mask_logits"].float().sigmoid() >= config.mask_threshold
     return scores, detected, masks
 
@@ -123,6 +160,7 @@ def evaluate(
 ) -> EvaluationResult:
     model.eval()
     stats = EntityMetrics()
+    unfiltered = EntityMetrics()
     future_stats = AnticipationMetrics()
     contacts = ContactMetrics()
     hands = HandMetrics()
@@ -241,6 +279,16 @@ def evaluate(
                 else None
             )
             verified = batch["annotations"].get("track_ids_verified")
+            probes = None
+            if (
+                config.action_probes
+                and anticipation_targets is not None
+                and anticipation_targets.sparse_epic
+                and getattr(anticipation_targets, "nouns", ())
+                and not use_memory
+                and not model.config.forecast_layers
+            ):
+                probes = _action_probes(model, outputs, anticipation_targets)
             events = anticipation_targets(batch) if anticipation_targets is not None else None
             current_generation = (
                 forecast_slot_valid(batch, outputs, []) if bindings is not None else None
@@ -270,6 +318,19 @@ def evaluate(
                     targets,
                     config.iou_threshold,
                 )
+                if (
+                    config.min_mask_score > 0
+                    and "mask_quality_logits" in outputs
+                    and targets.visible.numel()
+                ):
+                    raw = scores[index] >= config.visibility_threshold
+                    if "entity_observed" in outputs:
+                        raw &= outputs["entity_observed"][index]
+                    if "object_slots_only" in batch["annotations"] and "hand_visible" in outputs:
+                        raw[:, : outputs["hand_visible"].shape[-1]] = False
+                    unfiltered.update(
+                        masks[index], boxes[index], raw, targets, config.iou_threshold
+                    )
                 if "view_indices" in batch:
                     cross_view.update(
                         masks[index] & detected[index, :, :, None, None],
@@ -338,6 +399,8 @@ def evaluate(
                     )
                 if events is not None and events[index] is not None:
                     event = events[index]
+                    if probes is not None:
+                        future_stats.probe(event, forecast, *probes[index])
                     forecast_targets = targets
                     forecast_masks = masks[index]
                     local = batch["annotations"].get("frame_local_instances")
@@ -429,6 +492,7 @@ def evaluate(
     if isinstance(getattr(loader, "batch_sampler", None), RankBatches):
         reduced = merge_metrics(
             stats,
+            unfiltered,
             future_stats,
             contacts,
             hands,
@@ -460,6 +524,8 @@ def evaluate(
         alignment_attempts = reduced["alignment_attempts"]
 
     metrics = {"windows": windows, **stats.compute(), **segmentation_metrics}
+    if unfiltered.visible_targets:
+        metrics.update({f"before_quality_{k}": v for k, v in unfiltered.compute().items()})
     if failures:
         if not windows:
             raise OSError("No decodable validation windows")

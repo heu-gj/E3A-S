@@ -11,7 +11,13 @@ from omegaconf import OmegaConf
 
 from .artifacts import atomic_output
 from .checkpoint import checkpoint_model_config, load_checkpoint, model_metadata
-from .config import ActionSegmentationConfig, AnticipationConfig, ModelConfig, RunConfig
+from .config import (
+    ActionSegmentationConfig,
+    AnticipationConfig,
+    MatchingConfig,
+    ModelConfig,
+    RunConfig,
+)
 from .data import build_dataloader
 from .data.action_segmentation import segmentation_supervised
 from .data.loader import uses_memory
@@ -102,6 +108,7 @@ def _training_contract(config: RunConfig, sources: dict[str, RunConfig]) -> dict
         "source_data": source_data,
         "optimization_protocol": {
             "seed": settings.seed,
+            "matching": asdict(settings.matching),
             "loss": asdict(settings.loss),
             "max_batches_per_epoch": settings.max_batches_per_epoch,
             "max_grad_norm": settings.max_grad_norm,
@@ -140,11 +147,20 @@ def _comparable_contract(contract):
     comparable = {"world_size": 1, "epoch_source": None, **contract, "source_data": sources}
     if "optimization_protocol" in contract:
         comparable["optimization_protocol"] = {
+            "matching": asdict(MatchingConfig()),
             "segmentation": asdict(ActionSegmentationConfig()),
             **contract["optimization_protocol"],
         }
+        if "evaluation" in contract["optimization_protocol"]:
+            comparable["optimization_protocol"]["evaluation"] = {
+                "min_mask_score": 0.0,
+                "action_probes": False,
+                **contract["optimization_protocol"]["evaluation"],
+            }
         if "loss" in contract["optimization_protocol"]:
             comparable["optimization_protocol"]["loss"] = {
+                "mask_quality": 0.0,
+                "redundant_mask": 0.0,
                 "entity_no_object": 0.0,
                 "duplicate": 0.0,
                 "mask_boundary": 0.0,
@@ -242,6 +258,26 @@ def train(
     contract = _training_contract(config, configs)
 
     checkpoint = load_checkpoint(resume_from) if resume_from is not None else None
+    warm = None
+    if checkpoint is None and settings.initialize_from is not None:
+        path = Path(settings.initialize_from).expanduser()
+        if path.resolve().parent == Path(config.output_dir).expanduser().resolve():
+            raise ValueError("Choose a separate output directory for warm start")
+        warm = load_checkpoint(path)
+        previous = checkpoint_model_config(architecture, warm)
+        if model_metadata(
+            replace(
+                previous,
+                mask_quality=architecture.mask_quality,
+                multiscale_masks=architecture.multiscale_masks,
+                geometry=replace(
+                    previous.geometry, soft_mask_training=architecture.geometry.soft_mask_training
+                ),
+            )
+        ) != model_metadata(architecture):
+            raise ValueError("Incompatible initialization architecture or vocabulary")
+    if settings.loss.mask_quality and not architecture.mask_quality:
+        raise ValueError("mask_quality loss needs model.mask_quality=true")
     run_id = uuid4().hex
     if checkpoint is not None:
         previous_world = checkpoint.get("training_contract", {}).get("world_size", 1)
@@ -269,6 +305,7 @@ def train(
     if model is None:
         if (
             checkpoint is None
+            and warm is None
             and architecture.backbone_checkpoint is None
             and (
                 settings.backbone_warmup_epochs > 0
@@ -280,7 +317,9 @@ def train(
                 "Training will freeze a randomly initialized VGGT-Ω backbone.",
                 stacklevel=2,
             )
-        initial = replace(architecture, backbone_checkpoint=None) if checkpoint else architecture
+        initial = (
+            replace(architecture, backbone_checkpoint=None) if checkpoint or warm else architecture
+        )
         model = _initialize_model(initial, settings.seed)
     elif hasattr(model, "config") and model_metadata(model.config) != model_metadata(architecture):
         raise ValueError(
@@ -288,6 +327,22 @@ def train(
         )
     if checkpoint is not None:
         model.load_state_dict(checkpoint["model"], strict=True)
+    if warm is not None:
+        missing, extra = model.load_state_dict(warm["model"], strict=False)
+        allowed = (
+            "entity_head.quality.",
+            "entity_head.query_residual.",
+            "entity_head.fusion.",
+            "entity_head.patch_decoder.",
+        )
+        if extra or any(not k.startswith(allowed) for k in missing):
+            raise ValueError(f"Incompatible initialization weights: {missing}, {extra}")
+        if not rank():
+            print(
+                f"Warm start {settings.initialize_from}, fresh optimizer, initialized {len(missing)} new tensors",
+                flush=True,
+            )
+        del warm
     model.to(device)
     configure_backbone(model, settings, epoch=None)
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]

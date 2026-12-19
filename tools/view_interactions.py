@@ -11,10 +11,11 @@ import numpy as np
 import torch
 
 from e3a.checkpoint import checkpoint_model_config, load_checkpoint
-from e3a.config import load_config
+from e3a.config import EvaluationConfig, load_config
 from e3a.data.collate import collate_windows
 from e3a.data.loader import build_dataset
 from e3a.evaluation.anticipation import decode_forecasts
+from e3a.evaluation.mask_scores import composite, mask_scores
 from e3a.experiments import anticipation_targets, data_sources
 from e3a.geometry.camera import first_camera_frame, to_world, unproject, valid_camera
 from e3a.geometry.motion import window_scale
@@ -41,9 +42,11 @@ def names(root, kind):
         }
 
 
-def scene(batch, out, forecast, stride):
+def scene(batch, out, forecast, stride, evaluation=None):
+    evaluation = evaluation or EvaluationConfig()
+    _, active, rank = mask_scores(out, evaluation)
     centers = out["entity_centers_3d"]
-    valid = out["entity_center_valid"] & centers.isfinite().all(-1)
+    valid = active & out["entity_center_valid"] & centers.isfinite().all(-1)
     scale = window_scale(centers, valid)
     centers = (centers / scale[:, None, None, None])[0].cpu()
     valid = valid[0].cpu()
@@ -56,7 +59,6 @@ def scene(batch, out, forecast, stride):
         & cloud.isfinite().all(-1)
         & valid_camera(intrinsic, camera)[0, :, None, None]
     )
-    visibility = out["visibility_logits"][0].float().sigmoid()
     target = forecast.target_slot
     contact = out["contact_logits"][0, :, :2].argmax(-1).cpu()
     frames = []
@@ -68,11 +70,16 @@ def scene(batch, out, forecast, stride):
         )
         if target is not None:
             colors[target] = [255, 194, 61]
-        scores = out["mask_logits"][0, t].masked_fill(
-            (visibility[t] < 0.5)[:, None, None], -torch.inf
+        labels = (
+            composite(
+                out["mask_logits"][0, t].float().sigmoid(),
+                active[0, t],
+                rank[0, t],
+                evaluation.mask_threshold,
+            )
+            - 1
         )
-        best, labels = scores.max(0)
-        fg = (best >= 0).cpu().numpy()
+        fg = (labels >= 0).cpu().numpy()
         overlay = rgb.copy()
         overlay[fg] = 0.45 * rgb[fg] + 0.55 * colors[labels.cpu().numpy()[fg]]
         keep = good[t, ::stride, ::stride]
@@ -86,9 +93,7 @@ def scene(batch, out, forecast, stride):
                 "overlay": jpeg(overlay),
                 "nodes": nodes,
                 "points": base64.b64encode(packed.tobytes()).decode("ascii"),
-                "contact": [
-                    None if visibility[t, i] < 0.5 else int(contact[t, i]) for i in range(2)
-                ],
+                "contact": [None if not active[0, t, i] else int(contact[t, i]) for i in range(2)],
                 "time": float(
                     batch["frame_timestamps_sec"][0, t] - batch["protocol_cutoff_sec"][0]
                 ),
@@ -147,6 +152,9 @@ def main():
     arch.backbone_autocast = torch.device(args.device).type == "cuda"
     model = E3A(arch)
     model.load_state_dict(saved["model"], strict=True)
+    evaluation = EvaluationConfig(
+        **saved.get("training_contract", {}).get("optimization_protocol", {}).get("evaluation", {})
+    )
     del saved
     model.to(args.device).eval()
     dataset = build_dataset(source, "val")
@@ -156,7 +164,7 @@ def main():
     forecast = decode_forecasts(out, model.action_labels, targets.valid_indices, model.noun_labels)[
         0
     ]
-    payload = scene(batch, out, forecast, args.stride)
+    payload = scene(batch, out, forecast, args.stride, evaluation)
     verbs = names(source.data.epic_annotations, "verb")
     nouns = names(source.data.epic_annotations, "noun")
     payload["actions"] = [f"{verbs.get(v, v)} · {nouns.get(n, n)}" for v, n in forecast.top_actions]
