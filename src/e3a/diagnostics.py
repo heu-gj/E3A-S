@@ -215,6 +215,89 @@ def _timeline(path, frames, out, slots, active, vis, threshold):
     return series
 
 
+def mask_profile(out, hands):
+    """Last-frame raw object predictions, before ownership and duplicate filtering."""
+    scores = out.get("raw_visibility_logits", out["visibility_logits"])[0, -1, hands:].sigmoid()
+    probs = out.get("raw_mask_logits", out["mask_logits"])[0, -1, hands:].float().sigmoid()
+    active = scores >= 0.5
+    result = {"active": int(active.sum())}
+    for threshold in (0.3, 0.5, 0.7):
+        masks = (probs[active] >= threshold).byte().cpu().numpy()
+        areas = masks.sum((1, 2))
+        result[str(threshold)] = {
+            "empty": int((areas == 0).sum()),
+            "tiny_nonempty": int(
+                ((areas > 0) & (areas < 0.001 * probs.shape[-2] * probs.shape[-1])).sum()
+            ),
+        }
+        if threshold == 0.5:
+            fragments = []
+            for mask in masks:
+                if mask.any():
+                    stats = cv2.connectedComponentsWithStats(mask, connectivity=8)[2][
+                        1:, cv2.CC_STAT_AREA
+                    ]
+                    fragments.append(float(1 - stats.max() / stats.sum()))
+            result["mean_fraction_outside_largest"] = (
+                float(np.mean(fragments)) if fragments else None
+            )
+    return result
+
+
+def isolate_masks(model, batch, device, baseline, hands):
+    result = {"window": mask_profile(baseline, hands)}
+
+    def run(name, **changes):
+        out, _ = forward_window(
+            model, {**batch, **changes}, device, use_memory=False, segment_actions=False
+        )
+        result[name] = mask_profile(out, hands)
+
+    rgb = batch["rgb"]
+    if rgb.shape[1] > 1:
+        run(
+            "last_only", rgb=rgb[:, -1:], frame_timestamps_sec=batch["frame_timestamps_sec"][:, -1:]
+        )
+        run("repeated_last", rgb=rgb[:, -1:].expand_as(rgb).contiguous())
+        layers = list(model.entity_interactions.values())
+        old = [layer.temporal for layer in layers]
+        if any(m is not None for m in old):
+            try:
+                for layer in layers:
+                    layer.temporal = None
+                run("without_temporal")
+            finally:
+                for layer, module in zip(layers, old, strict=True):
+                    layer.temporal = module
+    detail = model.entity_head.detail
+    if detail is not None:
+        try:
+            model.entity_head.detail = None
+            run("without_detail")
+        finally:
+            model.entity_head.detail = detail
+    return result
+
+
+def decoder_masks(folder, rgb, out, selected):
+    rows = []
+    for q in selected:
+        cells = [_cell(rgb, f"Q{q:02} RGB")]
+        for i, layer in enumerate(out["aux_mask_logits"][0, -1]):
+            heat = layer[q].float().sigmoid().cpu().numpy()
+            cells.append(
+                _cell(
+                    cv2.applyColorMap(np.uint8(heat * 255), cv2.COLORMAP_VIRIDIS)[:, :, ::-1],
+                    f"Decoder {i + 1}",
+                )
+            )
+        for key, title in (("raw_mask_logits", "Raw"), ("mask_logits", "Resolved")):
+            mask = (out[key][0, -1, q] >= 0).int().cpu().numpy()
+            cells.append(_cell(_overlay(rgb, mask, "")[38:], title))
+        rows.append(np.hstack(cells))
+    _save(folder / "decoder_masks.jpg", np.vstack(rows))
+
+
 @torch.inference_mode()
 def visualize(root, name, batch, model, device, cfg, labels, category_names):
     model.eval()
@@ -262,8 +345,13 @@ def visualize(root, name, batch, model, device, cfg, labels, category_names):
             attn,
             cfg.evaluation.mask_threshold,
             out["coarse_mask_logits"][0, t] if "coarse_mask_logits" in out else None,
-        ),
+        )
+        if attn
+        else {},
+        "mask_probe": isolate_masks(model, batch, device, out, hands),
     }
+    if "aux_mask_logits" in out:
+        decoder_masks(folder, rgb, out, selected)
     if name == "epic":
         details["forecast"] = record
         details["timeline"] = _timeline(

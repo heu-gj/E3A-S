@@ -6,7 +6,7 @@ export EPIC_RGB_ROOT="${EPIC_RGB_ROOT:-/data2/gaojia/datasets/EPIC-KITCHENS}"
 export EPIC_ANNOTATIONS="${EPIC_ANNOTATIONS:-/data2/gaojia/code/epic-kitchen/epic-kitchens-100-annotations}"
 export VISOR_ROOT="${VISOR_ROOT:-/data2/gaojia/datasets/EPIC-VISOR/VISOR}"
 extra=("$VISOR_ROOT/frame_mapping.json")
-if [[ "${E3A_EXPERIMENT:-}" == epic_three || "${E3A_EXPERIMENT:-}" == epic_quality || "${E3A_EXPERIMENT:-}" == epic_focus ]]; then
+if [[ "${E3A_EXPERIMENT:-}" == epic_v2 || "${E3A_EXPERIMENT:-}" == epic_three || "${E3A_EXPERIMENT:-}" == epic_quality || "${E3A_EXPERIMENT:-}" == epic_focus ]]; then
     extra=("$EPIC_ANNOTATIONS/EPIC_100_test_timestamps.csv" "$VISOR_ROOT/GroundTruth-SparseAnnotations/"{annotations,rgb_frames}/val)
 fi
 for item in "$EPIC_RGB_ROOT" "$EPIC_ANNOTATIONS"/EPIC_100_{train,validation,video_info}.csv \

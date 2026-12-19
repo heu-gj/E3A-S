@@ -162,6 +162,9 @@ def _comparable_contract(contract):
             comparable["optimization_protocol"]["loss"] = {
                 "mask_quality": 0.0,
                 "coarse_mask": 0.0,
+                "aux_mask": 0.0,
+                "ownership": 0.0,
+                "object_noun": 0.0,
                 "redundant_mask": 0.0,
                 "entity_no_object": 0.0,
                 "duplicate": 0.0,
@@ -260,6 +263,23 @@ def train(
         )
     category_names = training_names(loader.dataset for loader in train_loaders.values())
     config = replace(config, model=architecture)
+    if config.training.loss.object_noun:
+        if (
+            not architecture.entity_v2
+            or not architecture.noun_labels
+            or not architecture.entity_num_classes
+        ):
+            raise ValueError("Object noun loss requires V2 with both vocabulary heads")
+        links = noun_links(category_names, epic_names(config.data.epic_annotations, "noun"))
+        positions = {label: i for i, label in enumerate(architecture.noun_labels)}
+        indices = [positions.get(links.get(i), -1) for i in range(architecture.entity_num_classes)]
+        if not any(i >= 0 for i in indices):
+            warnings.warn(
+                "No exact VISOR to EPIC noun links. Object noun loss inactive.", stacklevel=2
+            )
+        config = replace(
+            config, anticipation=replace(config.anticipation, semantic_noun_indices=indices)
+        )
     if config.anticipation.semantic_weight:
         roots = {
             src.data.epic_annotations
@@ -303,6 +323,8 @@ def train(
             )
         ) != model_metadata(architecture):
             raise ValueError("Incompatible initialization architecture or vocabulary")
+    if settings.loss.aux_mask and not architecture.entity_v2:
+        raise ValueError("Auxiliary masks require model.entity_v2")
     if settings.loss.coarse_mask and not architecture.coarse_masks:
         raise ValueError("coarse_mask loss needs model.coarse_masks=true")
     if settings.loss.mask_quality and not architecture.mask_quality:

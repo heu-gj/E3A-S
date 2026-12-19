@@ -24,6 +24,7 @@ from .heads.anticipation import AnticipationHead
 from .heads.coarse_geometry import CoarseGeometryHead
 from .heads.forecast_history import ForecastHistory
 from .heads.relation import CompactRelationHead, EntityRelationHead
+from .v2 import WindowDecoder
 
 
 class E3A(nn.Module):
@@ -87,24 +88,41 @@ class E3A(nn.Module):
         )
         nn.init.normal_(self.entity_queries, std=0.02)
         self.time_projection = nn.Linear(1, config.entity_dim, bias=False)
-        self.entity_interactions = nn.ModuleDict(
-            {
-                str(layer): EntityInteraction(
-                    self.backbone.token_dim,
-                    config.entity_dim,
-                    config.entity_attention_heads,
-                    temporal=config.entity_temporal_attention,
+        if config.entity_v2:
+            if (
+                config.num_hand_queries != 2
+                or config.memory.enabled
+                or config.coarse_masks
+                or config.refine_masks
+                or config.mask_quality
+                or config.multiscale_masks
+            ):
+                raise ValueError(
+                    "V2 requires two hand slots, no persistent memory and no V1 mask heads"
                 )
-                for layer in (14, 20)
-            }
-        )
-        self.entity_head = EntityHead(
-            config.entity_dim,
-            self.backbone.pixel_dim,
-            refine=config.refine_masks,
-            token_dim=self.backbone.token_dim if config.multiscale_masks else None,
-            quality=config.mask_quality,
-        )
+            self.entity_interactions = nn.ModuleDict()
+            self.entity_head = WindowDecoder(
+                config, self.backbone.pixel_dim, self.backbone.token_dim
+            )
+        else:
+            self.entity_interactions = nn.ModuleDict(
+                {
+                    str(layer): EntityInteraction(
+                        self.backbone.token_dim,
+                        config.entity_dim,
+                        config.entity_attention_heads,
+                        temporal=config.entity_temporal_attention,
+                    )
+                    for layer in (14, 20)
+                }
+            )
+            self.entity_head = EntityHead(
+                config.entity_dim,
+                self.backbone.pixel_dim,
+                refine=config.refine_masks,
+                token_dim=self.backbone.token_dim if config.multiscale_masks else None,
+                quality=config.mask_quality,
+            )
         self.entity_classifier = (
             nn.Linear(config.entity_dim, config.entity_num_classes)
             if config.entity_num_classes
@@ -254,7 +272,12 @@ class E3A(nn.Module):
         grid = None
         mask_grid = None
         coarse_masks = None
-        if geometry.enabled or self.config.multiscale_masks or self.config.coarse_masks:
+        if (
+            self.config.entity_v2
+            or geometry.enabled
+            or self.config.multiscale_masks
+            or self.config.coarse_masks
+        ):
             grid = tuple(size // self.backbone.patch_size for size in rgb.shape[-2:])
         if memory_update is not None:
             initial_queries = self.entity_queries.expand(rgb.shape[0], -1, -1)
@@ -284,7 +307,7 @@ class E3A(nn.Module):
         def interact(layer: int, tokens: Tensor, patch_token_start: int) -> Tensor:
             nonlocal entities, patches, coarse, coarse_alignment, mask_grid, coarse_masks
             if layer == 11:
-                if self.config.multiscale_masks:
+                if self.config.entity_v2 or self.config.multiscale_masks:
                     mask_grid = tokens[:, :, patch_token_start:].flatten(0, 1).unflatten(1, grid)
                 if memory_update is not None:
                     patches = memory_update.patch_features(tokens[:, :, patch_token_start:])
@@ -330,14 +353,22 @@ class E3A(nn.Module):
 
         predictions, _ = self.backbone(rgb, token_interaction=interact, return_dense_features=True)
         dense_features = predictions.pop("dense_features")
-        predictions["entity_tokens"] = entities
-        if coarse_masks is not None:
-            predictions["coarse_mask_logits"] = coarse_masks
-        predictions.update(
-            self.entity_head(
-                entities, dense_features, rgb.shape[-2:], rgb=rgb, patch_grid=mask_grid
+        if self.config.entity_v2:
+            predictions.update(
+                self.entity_head(
+                    self.entity_queries, time_embedding, dense_features, mask_grid, rgb.shape[-2:]
+                )
             )
-        )
+            entities = predictions["entity_tokens"]
+        else:
+            predictions["entity_tokens"] = entities
+            if coarse_masks is not None:
+                predictions["coarse_mask_logits"] = coarse_masks
+            predictions.update(
+                self.entity_head(
+                    entities, dense_features, rgb.shape[-2:], rgb=rgb, patch_grid=mask_grid
+                )
+            )
         if hands := self.config.num_hand_queries:
             predictions["hand_visible"] = (
                 predictions["visibility_logits"][:, :, :hands].sigmoid()
@@ -432,6 +463,8 @@ class E3A(nn.Module):
                 predictions["visibility_logits"],
             )
         if self.action_labels:
+            if self.config.entity_v2 and self.noun_labels:
+                predictions["object_noun_logits"] = self.anticipation_head.noun(relations)
             predictions["forecast_context"] = relations.mean(dim=(1, 2))
             forecast_features = relations
             target_presence = None

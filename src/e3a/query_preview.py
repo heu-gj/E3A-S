@@ -71,7 +71,7 @@ def query_preview(batch, out, t, config, directory, name, stamp):
     if "object_slots_only" in annotations and bool(annotations["object_slots_only"][0]):
         active[:hands] = False
     threshold = config.mask_threshold
-    prob = out["mask_logits"][0, t].float().sigmoid()
+    prob = out.get("raw_mask_logits", out["mask_logits"])[0, t].float().sigmoid()
     masks = (prob >= threshold).flatten(1).float()
     areas = masks.sum(1)
     cross = masks @ masks.T
@@ -95,6 +95,8 @@ def query_preview(batch, out, t, config, directory, name, stamp):
         "hand_count": hands,
         "pair_iou": iou.tolist(),
     }
+    if "raw_visibility_logits" in out:
+        record["raw_visibility"] = out["raw_visibility_logits"][0, t].sigmoid().tolist()
     if "mask_quality_logits" in out:
         record["mask_quality"] = out["mask_quality_logits"][0, t].float().sigmoid().tolist()
         record["mask_scores"] = ranks
@@ -113,7 +115,8 @@ def query_preview(batch, out, t, config, directory, name, stamp):
         if len(objects):
             hits = []
             merged = []
-            winner = composite(prob, active, rank, threshold).flatten() - 1
+            final = out["mask_logits"][0, t].float().sigmoid()
+            winner = composite(final, active, rank, threshold).flatten() - 1
             # Reconstruct the exact winner-takes-pixel image from preview.render.
             winner = winner.masked_fill((winner < 0) | ~valid, len(vis))
             counts = torch.bincount(winner, minlength=len(vis) + 1)[:-1]

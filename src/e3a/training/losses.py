@@ -124,6 +124,7 @@ def compute_entity_loss(
             "entity_no_object",
             "redundant_mask",
             "mask_quality",
+            "object_noun",
         }
     }
     matched_count = visibility_count = 0
@@ -435,6 +436,42 @@ def compute_entity_loss(
                 key = "entity_category"
                 future_sums[key] = future_sums.get(key, zero) + loss
                 future_counts[key] = future_counts.get(key, 0) + int(labeled.sum())
+                if weights.object_noun and future_config and future_config.semantic_noun_indices:
+                    mapping = classes.new_tensor(future_config.semantic_noun_indices)
+                    labels = mapping[classes[labeled]]
+                    keep = labels >= 0
+                    if keep.any():
+                        scores = predictions["object_noun_logits"][index, frames, slots[matches]][
+                            labeled
+                        ]
+                        key = "object_noun"
+                        future_sums[key] = future_sums.get(key, zero) + F.cross_entropy(
+                            scores[keep].float(), labels[keep], reduction="sum"
+                        )
+                        future_counts[key] = future_counts.get(key, 0) + int(keep.sum())
+        if weights.aux_mask:
+            layers = predictions["aux_mask_logits"][index, frames, :, slots[matches]]
+            sums["aux_mask"] = (
+                sums["aux_mask"]
+                + torch.stack(
+                    [coarse_mask_loss(layer, masks, valid).sum() for layer in layers.unbind(1)]
+                ).mean()
+            )
+        if weights.ownership:
+            # Each labeled pixel votes for exactly one matched query. Ignore void,
+            # padding and background. No scene-wide negatives on sparse VISOR.
+            for frame in frames.unique():
+                here = frames == frame
+                owners = slots[matches[here]]
+                truth = masks[here].bool() & valid[here]
+                owned = truth.sum(0) == 1
+                ids = truth.long().argmax(0)[owned]
+                logits = clip["mask_logits"][frame, :, owned].float()
+                # EntitySeg person regions can include hands with no side label.
+                start = num_hands if dense_objects else 0
+                loss = F.cross_entropy(logits[start:].T, owners[ids] - start, reduction="none")
+                counts = (truth & owned).sum((-2, -1)).clamp_min(1)
+                sums["ownership"] = sums["ownership"] + (loss / counts[ids]).sum()
         if weights.coarse_mask:
             # Share final Hungarian assignments and the original valid-pixel mask.
             logits = predictions["coarse_mask_logits"][index, frames, slots[matches]]
@@ -491,6 +528,7 @@ def compute_entity_loss(
             "entity_no_object",
             "redundant_mask",
             "mask_quality",
+            "object_noun",
         }:
             total = total + getattr(weights, name) * components[name]
     return EntityLoss(

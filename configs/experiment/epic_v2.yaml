@@ -1,0 +1,38 @@
+# @package _global_
+defaults:
+  - epic_three
+  - _self_
+
+model:
+  entity_v2: true
+  refine_masks: false
+  entity_temporal_attention: false
+  write_scene_registers: false
+  geometry:
+    soft_mask_training: true
+sources:
+  visor:
+    frames_per_window: 2
+    window_stride: 2
+training:
+  matching:
+    independent: true
+    mask_bce: 2.0
+    mask_dice: 4.0
+    box_l1: 0.0
+    box_giou: 0.0
+    visibility: 0.5
+  loss:
+    mask_bce: 2.0
+    mask_dice: 4.0
+    mask_boundary: 0.25
+    box_l1: 1.0
+    box_giou: 0.5
+    aux_mask: 1.0
+    ownership: 0.5
+    object_noun: 0.25
+    entity_no_object: 1.0
+    duplicate: 0.0
+evaluation:
+  action_probes: true
+output_dir: outputs/epic_v2

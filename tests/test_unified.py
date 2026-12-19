@@ -443,7 +443,8 @@ def test_target_recall_uses_marginals_and_excludes_weak_links():
 
 
 @pytest.mark.parametrize(
-    "three,upgrade", [(False, None), (True, "epic_quality"), (True, "epic_focus")]
+    "three,upgrade",
+    [(False, None), (True, "epic_quality"), (True, "epic_focus"), (True, "epic_v2")],
 )
 def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch, three, upgrade):
     from pycocotools import mask as coco
@@ -520,10 +521,24 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
             folder = sparse / "annotations" / split
             folder.mkdir(exist_ok=True)
             (folder / "P01_02.json").write_text(js.read_text().replace("P01_01", "P01_02"))
+        if upgrade == "epic_v2":
+            for image in list(sparse.rglob("*.jpg")):
+                shutil.copy(image, image.with_name(image.name.replace("0017", "0018")))
+            for path in sparse.rglob("*.json"):
+                contents = json.loads(path.read_text())
+                row = contents["video_annotations"][0]
+                contents["video_annotations"].append(
+                    json.loads(json.dumps(row).replace("0017", "0018"))
+                )
+                path.write_text(json.dumps(contents))
     cfg = load_config(
         ROOT / "configs",
         overrides=[
-            "experiment=epic_three" if three else "experiment=epic_entityseg",
+            "experiment=epic_v2"
+            if upgrade == "epic_v2"
+            else "experiment=epic_three"
+            if three
+            else "experiment=epic_entityseg",
             "device=cpu",
             "data.image_size=[64,64]",
             "model.backbone_embed_dim=64",
@@ -572,6 +587,32 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
     assert result.optimizer_steps == (4 if three else 2)
     counts = result.epochs[0].source_loss_counts
     if three:
+        if upgrade == "epic_v2":
+            import zipfile
+
+            assert counts["visor"]["object_noun"] == 2
+            assert counts["visor"]["aux_mask"] == counts["visor"]["ownership"] == 4
+            assert counts["epic"]["future_action"] == 2
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "inspect_queries.py",
+                    "--checkpoint",
+                    str(tmp_path / "out/last.pt"),
+                    "--device",
+                    "cpu",
+                    "--diagnose",
+                    "--grad-samples",
+                    "1",
+                    "--output",
+                    str(tmp_path / "diag"),
+                ],
+            )
+            runpy.run_path(str(ROOT / "tools/inspect_queries.py"), run_name="__main__")
+            with zipfile.ZipFile(next((tmp_path / "diag").glob("*.zip"))) as archive:
+                assert "visor/decoder_masks.jpg" in archive.namelist()
+                assert "last_only" in json.loads(archive.read("summary.json"))["epic"]["mask_probe"]
+            return
         assert counts["visor"]["mask_dice"] == 2
         assert not counts["epic"].get("mask_dice")
         assert "future_action" not in counts["visor"]
