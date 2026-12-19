@@ -55,6 +55,7 @@ def train_epoch(
     snapshot=None,
     previews=None,
     quick=None,
+    inspect_gradients=None,
     partial=None,
 ) -> EpochResult:
     model.train()
@@ -221,6 +222,8 @@ def train_epoch(
         objective.backward()
         if timer:
             timer.mark("backward")
+        if inspect_gradients:
+            inspect_gradients(model)
         nn.utils.clip_grad_norm_(optimized_parameters, max_norm, error_if_nonfinite=True)
         optimizer.step()
         if timer:

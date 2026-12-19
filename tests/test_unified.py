@@ -512,6 +512,7 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
 
         cfg.training.max_batches_per_epoch = None
         cfg.training.preview_every = 4
+        cfg.sources["entity"].entityseg_buckets = [[64, 64]]
         monkeypatch.setenv("E3A_QUICK_EVERY", "2")
         joint = data_sources(cfg)
         epic = build_dataset(joint["epic"], "train")
@@ -544,6 +545,33 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
         assert "mean_mask_iou" in quick["metrics"]["entity"]
         assert timing["mean_ms"]["epic"]["forward"] > 0
         assert timing["mean_ms"]["visor"]["backward"] > 0
+        for name in ("entity", "visor", "anticipation"):
+            preview = tmp_path / "out/previews"
+            assert (preview / f"{name}_queries_latest.jpg").exists()
+            assert (preview / f"{name}_iou_latest.jpg").exists()
+            record = json.loads((preview / f"{name}_queries_latest.json").read_text())
+            assert len(record["top_objects"]) == 16
+            assert min(record["top_objects"]) >= 2
+            if name == "anticipation":
+                assert "target_slot" in record
+        argv = [
+            "inspect_queries.py",
+            "--checkpoint",
+            str(tmp_path / "out/last.pt"),
+            "--device",
+            "cpu",
+            "--output",
+            str(tmp_path / "probe"),
+        ]
+        monkeypatch.setattr("sys.argv", argv)
+        runpy.run_path(str(ROOT / "tools/inspect_queries.py"), run_name="__main__")
+        monkeypatch.setattr("sys.argv", argv + ["--source", "entity", "--fit-steps", "2"])
+        runpy.run_path(str(ROOT / "tools/inspect_queries.py"), run_name="__main__")
+        row = json.loads(
+            next((tmp_path / "probe").rglob("entity_fit.jsonl")).read_text().splitlines()[-1]
+        )
+        assert row["preclip_grad_l2"]["entity_head.mask_embedding"] > 0
+        assert "best_raw_iou" in row["final"]
     assert counts["entity"]["mask_dice"] == 1
     assert "entity_category" not in counts["entity"] and "future_action" not in counts["entity"]
     assert counts["epic"]["future_action"] == (2 if three else 1)

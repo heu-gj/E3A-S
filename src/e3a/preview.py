@@ -14,6 +14,7 @@ from .data.collate import collate_windows
 from .data.video import Letterbox
 from .evaluation.anticipation import decode_forecasts
 from .models.episode import forward_window
+from .query_preview import query_preview
 
 
 def _example(dataset, epic):
@@ -55,9 +56,11 @@ def _overlay(rgb, ids, title):
 
 
 @torch.inference_mode()
-def render(model, example, device, config, label):
+def render(model, example, device, config, label, *, queries=None):
     batch, t, index = example
     outputs, _ = forward_window(model, batch, device, use_memory=False, segment_actions=False)
+    if queries:
+        query_preview(batch, outputs, t, config, *queries)
     active = outputs["visibility_logits"][0, t].float().sigmoid() >= config.visibility_threshold
     if "entity_observed" in outputs:
         active &= outputs["entity_observed"][0, t]
@@ -95,8 +98,10 @@ def _names(root, kind):
 
 
 @torch.inference_mode()
-def action_preview(model, batch, device, labels):
+def action_preview(model, batch, device, labels, *, queries=None):
     out, _ = forward_window(model, batch, device, use_memory=False, segment_actions=False)
+    if queries:
+        query_preview(batch, out, batch["rgb"].shape[1] - 1, *queries)
     forecast = decode_forecasts(out, model.action_labels, noun_labels=model.noun_labels)[0]
     event = batch["annotations"]["action_segments"][0][0]
     gt = (event.label, event.noun)
@@ -164,6 +169,7 @@ class Previews:
             with torch.random.fork_rng(devices=devices):
                 for name, (dataset, epic) in self.sources.items():
                     try:
+                        queries = (self.directory, name, f"e{epoch:03}_b{done:06}")
                         if name == "anticipation":
                             if self.action_batch is None:
                                 for i in range(min(12, len(dataset))):
@@ -174,7 +180,11 @@ class Previews:
                             if self.action_batch is None:
                                 raise ValueError("No readable EPIC preview window")
                             image, record = action_preview(
-                                model, self.action_batch, self.device, self.action_labels
+                                model,
+                                self.action_batch,
+                                self.device,
+                                self.action_labels,
+                                queries=(self.evaluation, *queries),
                             )
                             record.update(epoch=epoch, batch=done)
                             with atomic_output(self.directory / "anticipation_latest.json") as tmp:
@@ -189,7 +199,12 @@ class Previews:
                         label = f"{name} E{epoch} B{done}"
                         if name != "anticipation":
                             image = render(
-                                model, self.examples[name], self.device, self.evaluation, label
+                                model,
+                                self.examples[name],
+                                self.device,
+                                self.evaluation,
+                                label,
+                                queries=queries,
                             )
                         ok, encoded = cv2.imencode(
                             ".jpg",

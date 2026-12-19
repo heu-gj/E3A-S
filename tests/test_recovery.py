@@ -241,3 +241,36 @@ def test_live_speed_diagnostics(tmp_path, capsys):
     second.write_text(json.dumps(old) + "\n")
     report(tmp_path, 10, "epic", 2)
     assert "interval means" in capsys.readouterr().out
+
+
+def test_query_preview_separates_gating_and_overlap(tmp_path):
+    from e3a.query_preview import query_preview
+
+    batch = {
+        "rgb": torch.zeros(1, 1, 3, 2, 2),
+        "annotations": {
+            "mask_available": torch.tensor([[True]]),
+            "instance_map": torch.tensor([[[[1, 1], [2, 2]]]]),
+        },
+    }
+    pred = {
+        "visibility_logits": torch.tensor([[[2.0, 1.0, -2.0]]]),
+        "mask_logits": torch.tensor(
+            [
+                [
+                    [
+                        [[1.0, 1.0], [-1.0, -1.0]],
+                        [[2.0, -1.0], [-1.0, -1.0]],
+                        [[-1.0, -1.0], [2.0, 2.0]],
+                    ]
+                ]
+            ]
+        ),
+        "future_target_logits": torch.tensor([[1.0, 1.0, 1.0, 2.0]]),
+    }
+    report = query_preview(batch, pred, 0, RunConfig().evaluation, tmp_path, "anticipation", "test")
+    assert report["target_slot"] is None
+    assert report["best_raw_iou"] == [1, 1]
+    assert report["best_active_iou"] == [1, 0]
+    assert report["best_composite_iou"] == [0.5, 0]
+    assert report["pair_iou"][0][1] == 0.5
