@@ -1,0 +1,51 @@
+from fractions import Fraction
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from e3a.data.epic_frames import _check_pts, extract_pyav, folder, read_window
+
+
+def test_exact_epic_ticks():
+    stream = SimpleNamespace(
+        start_time=0, time_base=Fraction(1, 60000), average_rate=Fraction(60000, 1001)
+    )
+    frame = SimpleNamespace(is_corrupt=False, time_base=stream.time_base, pts=157157)
+    _check_pts(frame, stream, 158)
+    for invalid in (None, 157158, 158158, 156156):
+        frame.pts = invalid
+        with pytest.raises(ValueError):
+            _check_pts(frame, stream, 158)
+
+
+def test_epic_pyav_repair(tmp_path):
+    av = pytest.importorskip("av")
+    video = tmp_path / "P01_10.MP4"
+    with av.open(str(video), "w") as container:
+        stream = container.add_stream("libx264", rate=Fraction(60000, 1001))
+        stream.codec_context.width, stream.codec_context.height = 64, 48
+        stream.codec_context.pix_fmt = "yuv420p"
+        for i in range(800):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((48, 64, 3), (i % 8) * 30, np.uint8), format="rgb24"
+            )
+            frame.pts = i
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+    numbers = [1, 59, 158, 792]
+    job = (tmp_path, video, (48, 64), 95, numbers, 0)
+    checks = [(1, 59), (158,), (792,)]
+    assert extract_pyav(job, checks)["written"] == 4
+    directory = folder(*job[:4])
+    (directory / "frame_0000000158.jpg").write_bytes(b"broken")
+    (directory / "unverified").touch()
+    result = extract_pyav(job, checks)
+    assert result["reused"] == 3 and result["written"] == 1
+    images, _ = read_window(*job[:4], [n - 1 for n in numbers])
+    for image, n in zip(images, numbers, strict=True):
+        assert abs(image.mean() - ((n - 1) % 8) * 30) < 6
+    with pytest.raises(ValueError):
+        extract_pyav((*job[:4], [801], 0), [])
+    with pytest.raises(ValueError, match="Unverified"):
+        read_window(*job[:4], [0])

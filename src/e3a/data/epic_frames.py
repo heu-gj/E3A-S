@@ -114,17 +114,10 @@ def extract(job):
                 if not ok or bgr is None or bgr.shape[:2] != source:
                     problem = f"invalid frame {number}"
                     break
-                if written % 16 == 0 and shutil.disk_usage(directory).free < reserve:
-                    raise OSError("Free disk space below reserve. Extraction paused.")
                 rgb = layout.transform(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                content = cv2.cvtColor(rgb[layout.region], cv2.COLOR_RGB2BGR)
-                ok, buf = cv2.imencode(".jpg", content, [cv2.IMWRITE_JPEG_QUALITY, quality])
-                if not ok:
-                    raise OSError(f"JPEG encode failed for {video} frame {number}")
-                with atomic_output(directory / f"frame_{number:010d}.jpg") as tmp:
-                    tmp.write_bytes(buf.tobytes())
-                records[str(number)] = [digest(buf), digest(rgb), int(buf.size)]
-                load_one(directory, number, records, layout)
+                save_frame(
+                    directory, video, number, layout, rgb, quality, records, written, reserve
+                )
                 written += 1
                 if written % 256 == 0:
                     publish(directory, source, records)
@@ -147,3 +140,134 @@ def extract(job):
 def publish(directory, source, records):
     with atomic_output(directory / "index.json") as tmp:
         tmp.write_text(json.dumps({"key": directory.name, "source": source, "frames": records}))
+
+
+def save_frame(directory, video, number, layout, rgb, quality, records, written, reserve):
+    if written % 16 == 0 and shutil.disk_usage(directory).free < reserve:
+        raise OSError("Free disk space below reserve. Extraction paused.")
+    content = cv2.cvtColor(rgb[layout.region], cv2.COLOR_RGB2BGR)
+    ok, buf = cv2.imencode(".jpg", content, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise OSError(f"JPEG encode failed for {video} frame {number}")
+    with atomic_output(directory / f"frame_{number:010d}.jpg") as tmp:
+        tmp.write_bytes(buf.tobytes())
+    records[str(number)] = [digest(buf), digest(rgb), int(buf.size)]
+    load_one(directory, number, records, layout)
+
+
+def _check_pts(frame, stream, number):
+    if frame.is_corrupt or frame.pts is None or frame.time_base != stream.time_base:
+        raise ValueError(f"Invalid decoded picture at frame {number}")
+    ticks = (frame.pts - stream.start_time) * stream.time_base * stream.average_rate
+    if ticks != number - 1:
+        raise ValueError(f"Frame {number}: pts={frame.pts}, elapsed={ticks}, expected={number - 1}")
+
+
+def _picture(frame, layout):
+    if (frame.height, frame.width) != layout.source:
+        raise ValueError(f"Resolution changed at PTS {frame.pts}")
+    return layout.transform(frame.to_ndarray(format="rgb24"))
+
+
+def _seek_check(video, checks, layout, records):
+    import av
+
+    with av.open(str(video)) as container:
+        stream = container.streams.video[0]
+        stream.codec_context.thread_count = 2
+        for window in checks:
+            pending = set(window)
+            start = min(pending)
+            offset = (start - 1) / (stream.time_base * stream.average_rate)
+            container.seek(stream.start_time + int(offset), stream=stream, backward=True)
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    raise ValueError("Missing PTS during seek")
+                if frame.pts < stream.start_time + offset:
+                    continue
+                _check_pts(frame, stream, start)
+                if start in pending:
+                    if digest(_picture(frame, layout)) != records[str(start)][1]:
+                        raise ValueError(f"Seek RGB mismatch at frame {start}")
+                    pending.remove(start)
+                if not pending:
+                    break
+                start += 1
+            if pending:
+                raise ValueError(f"Seek stopped before frame {min(pending)}")
+
+
+def extract_pyav(job, checks):
+    """Verify every picture through the last request, including cached prefixes."""
+    import av
+
+    from .video import video_info
+
+    root, video, size, quality, numbers, reserve = job
+    cv2.setNumThreads(1)
+    directory = folder(root, video, size, quality)
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / "unverified"
+    marker.write_text("PyAV verification pending")
+    wanted = set(numbers)
+    last = max(wanted)
+    _, fps, source = video_info(video)
+    layout = Letterbox(source, tuple(size))
+    try:
+        prior, old = lookup(directory)
+        if prior != source:
+            old = {}
+    except (OSError, ValueError, KeyError, TypeError):
+        old = {}
+    records = {}
+    written = 0
+    try:
+        with av.open(str(video)) as container:
+            stream = container.streams.video[0]
+            stream.codec_context.thread_count = 2
+            if (
+                stream.start_time is None
+                or not stream.average_rate
+                or abs(float(stream.average_rate) - fps) > 1e-6
+            ):
+                raise ValueError(f"Ambiguous time grid: fps={fps}, stream={stream.average_rate}")
+            for number, frame in enumerate(container.decode(stream), 1):
+                _check_pts(frame, stream, number)
+                if number not in wanted:
+                    continue
+                rgb = _picture(frame, layout)
+                key = str(number)
+                try:
+                    if old[key][1] == digest(rgb) and len(old[key]) == 3:
+                        load_one(directory, number, old, layout)
+                        records[key] = old[key]
+                except (OSError, KeyError, TypeError, IndexError, ValueError, cv2.error):
+                    pass
+                if key not in records:
+                    save_frame(
+                        directory, video, number, layout, rgb, quality, records, written, reserve
+                    )
+                    written += 1
+                    if written % 256 == 0:
+                        publish(directory, source, {**old, **records})
+                if number == last:
+                    break
+        if len(records) != len(wanted):
+            raise ValueError(f"Decode stopped before frame {min(wanted - set(map(int, records)))}")
+        _seek_check(video, checks, layout, records)
+    except av.error.FFmpegError as exc:
+        raise ValueError(f"PyAV decode failed: {exc}") from exc
+    if folder(root, video, size, quality) != directory:
+        raise ValueError(f"Source changed during extraction: {video}")
+    publish(directory, source, records)
+    marker.unlink()
+    return {
+        "video": str(video),
+        "requested": len(wanted),
+        "written": written,
+        "reused": len(records) - written,
+        "missing": 0,
+        "problem": None,
+        "bytes": sum(r[2] for r in records.values()),
+        "decoder": "pyav",
+    }

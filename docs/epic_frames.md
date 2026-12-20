@@ -63,3 +63,27 @@ With E3A_EPIC_FRAMES set, EPIC skips NPZ entirely. Strict mode rejects missing
 or corrupt JPEGs. Without strict mode the full window falls back to checked
 MP4 and the existing decode-error policy applies. Unset E3A_EPIC_FRAMES to
 restore original NPZ behavior. Neither path deletes old caches or archives.
+
+## Independent decode and recovery
+
+Wait for existing writers to exit. In the same E3A environment, run
+
+```bash
+python -m pip install av
+python -u tools/prepare_epic_frames.py --mode build --decoder pyav --workers 4 --reserve-gib 180
+```
+
+This rechecks every planned video. PyAV decodes the first video stream in
+presentation order through the last requested frame. Each original PTS must
+land exactly on the frame grid relative to the stream start. Variable rate,
+missing timestamps and gaps fail closed. The planned FPS still comes from
+OpenCV metadata and must agree with the stream rate. Independent PyAV seeks
+check the first, random and last windows. Existing JPEGs are reused only
+after checking the pre-encode RGB hash and stored JPEG. The resulting index
+contains only the current plan. The offline reader and VISOR are unchanged.
+
+For quicker recovery, --decoder repair sends marked videos directly to PyAV.
+Other videos run the usual OpenCV build and checks with a PyAV retry on
+failure. This leaves successful OpenCV videos without a full PyAV audit.
+Both options require build mode and skip pilot timing. A failed video remains
+blocked and counts as unavailable until successfully checked.

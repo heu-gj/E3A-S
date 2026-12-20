@@ -17,7 +17,7 @@ import numpy as np
 
 from e3a.artifacts import atomic_output
 from e3a.config import load_config
-from e3a.data.epic_frames import digest, extract, folder, lookup, read_window
+from e3a.data.epic_frames import digest, extract, extract_pyav, folder, lookup, read_window
 from e3a.data.loader import build_dataset
 from e3a.data.video import epic_file_origin, read_frames_with_layout
 from e3a.experiments import data_sources
@@ -98,11 +98,19 @@ def _check_video(job, checks, bench):
     return result
 
 
-def full_video(job, checks, bench=False):
+def full_video(job, checks, bench=False, decoder="opencv"):
     root, video, size, quality, wanted, _ = job
     marker = folder(root, video, size, quality) / "unverified"
     # Keep suspect files off the training path until a successful new check.
     try:
+        if decoder == "pyav":
+            return extract_pyav(job, checks)
+        if decoder == "repair":
+            if not marker.exists():
+                previous = full_video(job, checks)
+                if not previous["missing"]:
+                    return previous
+            return extract_pyav(job, checks)
         result = _check_video(job, checks, bench)
         if result["missing"]:
             marker.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +151,15 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--reserve-gib", type=int, default=180)
+    parser.add_argument("--decoder", choices=["opencv", "repair", "pyav"], default="opencv")
     args = parser.parse_args()
+    if args.decoder != "opencv":
+        if args.mode != "build":
+            parser.error("Use --mode build with --decoder repair or pyav")
+        import importlib.util
+
+        if importlib.util.find_spec("av") is None:
+            parser.error("Install PyAV with python -m pip install av")
     if not 90 <= args.quality <= 100:
         parser.error("JPEG quality must be between 90 and 100")
     if args.workers < 1 or args.reserve_gib < 1:
@@ -175,6 +191,7 @@ def main():
 
     report = {
         "experiment": args.experiment,
+        "decoder": args.decoder,
         "size": size,
         "quality": args.quality,
         "unique_frames": total,
@@ -244,7 +261,9 @@ def main():
         for video in videos:
             ordered = sorted(windows[video])
             checks = sorted({ordered[0], rng.choice(ordered), ordered[-1]})
-            pending[pool.submit(full_video, job(video, ordered), checks)] = video
+            pending[pool.submit(full_video, job(video, ordered), checks, False, args.decoder)] = (
+                video
+            )
         for future in as_completed(pending):
             try:
                 result = future.result()
