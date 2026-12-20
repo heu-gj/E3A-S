@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from ..artifacts import atomic_output
-from .video import Letterbox, check_epic_position
+from .video import Letterbox, check_epic_position, epic_origin
 
 
 def folder(root, video, size, quality):
@@ -101,7 +101,10 @@ def extract(job):
                 if number != 1 and number not in missing:
                     continue
                 try:
-                    check_epic_position(cap, number - 1)
+                    if number == 1:
+                        origin = epic_origin(cap)
+                    else:
+                        check_epic_position(cap, number - 1, origin)
                 except OSError as err:
                     problem = str(err)
                     break

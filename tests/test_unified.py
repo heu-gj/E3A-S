@@ -1266,3 +1266,38 @@ def test_offline_early_eof_preserves_numbers(unified_clip, tmp_path):
     assert frames[0].mean() > frames[1].mean()
     with pytest.raises(FileNotFoundError):
         read_window(root, video, ds.image_size, 95, [24])
+
+
+@pytest.mark.parametrize("origin", [0.0, 1.0, -2.0, 17.0])
+def test_epic_origin_keeps_frame_identity(origin):
+    from e3a.data.video import check_epic_position, epic_origin
+
+    class Capture:
+        def getBackendName(self):
+            return "FFMPEG"
+
+        def __init__(self):
+            self.data = {
+                cv2.CAP_PROP_PTS: origin,
+                cv2.CAP_PROP_POS_FRAMES: 1,
+                cv2.CAP_PROP_POS_MSEC: 0,
+                cv2.CAP_PROP_FPS: 30,
+            }
+
+        def get(self, key):
+            return self.data[key]
+
+    capture = Capture()
+    base = epic_origin(capture)
+    assert base == origin
+    capture.data.update({cv2.CAP_PROP_POS_FRAMES: 101, cv2.CAP_PROP_PTS: origin + 100})
+    check_epic_position(capture, 100, base)
+    for wrong in (99, 101):
+        capture.data[cv2.CAP_PROP_PTS] = origin + wrong
+        with pytest.raises(OSError, match="alignment mismatch"):
+            check_epic_position(capture, 100, base)
+    capture.data.update(
+        {cv2.CAP_PROP_POS_FRAMES: 1, cv2.CAP_PROP_PTS: origin, cv2.CAP_PROP_POS_MSEC: 34}
+    )
+    with pytest.raises(OSError, match="stream start"):
+        epic_origin(capture)

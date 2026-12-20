@@ -1,6 +1,7 @@
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -86,15 +87,39 @@ def read_frames(
     return read_frames_with_layout(path, indices, image_size, depth=depth)[0]
 
 
-def check_epic_position(capture, index):
+def epic_origin(capture):
+    """Call just after grabbing the first frame from a freshly opened stream."""
+    pts = capture.get(cv2.CAP_PROP_PTS)
+    # Avoid treating a missing initial frame as an arbitrary container offset.
+    start = capture.get(cv2.CAP_PROP_POS_MSEC) * capture.get(cv2.CAP_PROP_FPS) / 1000
+    if not abs(start) < 0.5:
+        raise OSError(f"EPIC first frame is not at stream start: relative frame={start}, pts={pts}")
+    check_epic_position(capture, 0, pts)
+    return pts
+
+
+@lru_cache(maxsize=512)
+def _epic_origin_for_file(path, size, mtime_ns):
+    # Never infer the offset from the result of a random seek: doing so would
+    # silently normalize away a wrong seek. The file stamp invalidates old probes.
+    probe = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
+    try:
+        if not probe.grab():
+            raise OSError(f"Cannot probe EPIC first frame: {path}")
+        return epic_origin(probe)
+    finally:
+        probe.release()
+
+
+def check_epic_position(capture, index, origin=0.0):
     # CAP_PROP_PTS is expressed in frame periods on the FFmpeg backend.
     pts = capture.get(cv2.CAP_PROP_PTS)
     position = capture.get(cv2.CAP_PROP_POS_FRAMES)
     if capture.getBackendName() != "FFMPEG" or not (
-        abs(pts - index) < 0.5 and abs(position - 1 - index) < 0.5
+        abs(pts - origin - index) < 0.5 and abs(position - 1 - index) < 0.5
     ):
         raise OSError(
-            f"EPIC alignment mismatch at frame {index + 1}: pts={pts}, position={position}"
+            f"EPIC alignment mismatch at frame {index + 1}: pts={pts}, origin={origin}, expected_pts={origin + index}, position={position}"
         )
 
 
@@ -107,6 +132,10 @@ def read_frames_with_layout(
     preroll: int = 0,
     check_epic: bool = False,
 ) -> tuple[np.ndarray, Letterbox]:
+    if check_epic:
+        path = Path(path).resolve()
+        stamp = path.stat()
+        origin = _epic_origin_for_file(path, stamp.st_size, stamp.st_mtime_ns)
     capture = cv2.VideoCapture(str(path))
     frames = []
     layout = None
@@ -133,7 +162,7 @@ def read_frames_with_layout(
             if not ok:
                 raise OSError(f"Could not decode frame {index} of {path}")
             if check_epic:
-                check_epic_position(capture, index)
+                check_epic_position(capture, index, origin)
             if depth:
                 if frame.ndim == 3 and frame.shape[-1] == 1:
                     frame = frame[..., 0]

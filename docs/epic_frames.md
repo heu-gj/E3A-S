@@ -24,7 +24,10 @@ space before using build mode.
 
 Frames are numbered from one using the existing observation windows. Each
 requested frame must match the OpenCV FFmpeg position and PTS in frame
-periods. Variable-rate streams or offsets may be rejected. For each complete
+periods. PTS is measured relative to the first decoded frame of each file, including
+for checked random seeks. A fixed timestamp origin does not change frame IDs.
+The first frame must also be at the stream start. Timestamp jumps, invalid
+positions and variable-rate streams can still be rejected. For each complete
 video, first, seeded random and last windows are cross-checked by comparing
 pre-JPEG RGB hashes from sequential decoding to independent MP4 seeks.
 Only fitted content is encoded. The original letterbox placement is restored
