@@ -689,7 +689,10 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
                 result3 = train(cfg)
                 assert result3.epochs[0].source_loss_counts["epic"]["future_target"] == 1
                 updated = load_checkpoint(cfg.output_dir / "last.pt")["model"]
-                for key in ("entity_head.xyz_projection.weight", "anticipation_head.pointer.weight"):
+                for key in (
+                    "entity_head.xyz_projection.weight",
+                    "anticipation_head.pointer.weight",
+                ):
                     assert updated[key].isfinite().all() and updated[key].abs().sum() > 0
                 v31 = load_config(ROOT / "configs", overrides=["experiment=epic_v31"])
                 cfg.model.detail_ownership = v31.model.detail_ownership
@@ -1193,3 +1196,73 @@ def test_semantics_and_action_contribution():
     assert explain()["candidates"][0]["frame"] is None
     out["future_target_logits"][0, 2] = 20.0
     assert explain()["action_slot"] is None and explain()["candidates"][0]["category"] is None
+
+
+def test_offline_epic_exact(unified_clip, tmp_path, monkeypatch):
+    from e3a.data.datasets import visor
+    from e3a.data.epic_frames import extract, folder
+
+    monkeypatch.delenv("E3A_EPIC_FRAMES", raising=False)
+    monkeypatch.delenv("E3A_EPIC_STRICT", raising=False)
+    monkeypatch.setenv("E3A_JPEG_QUALITY", "95")
+    ds = build_dataset(unified_clip, "train")
+    original = ds[0]
+    video = ds.windows[0].frames[0].path
+    numbers = original["frame_indices"].tolist()
+    root = tmp_path / "frames"
+    job = (root, video, ds.image_size, 95, numbers + numbers, 0)
+    assert extract(job)["written"] == 8
+    assert extract(job)["reused"] == 8
+    monkeypatch.setenv("E3A_EPIC_FRAMES", str(root))
+    monkeypatch.setenv("E3A_CACHE_DIR", str(tmp_path / "unused"))
+    offline = build_dataset(unified_clip, "train")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            visor, "read_frames_with_layout", lambda *a, **kw: pytest.fail("unexpected MP4")
+        )
+        result = offline[0]
+    for k in ("frame_indices", "frame_timestamps_sec", "protocol_cutoff_sec", "cutoff_sec"):
+        assert torch.equal(torch.as_tensor(original[k]), torch.as_tensor(result[k]))
+    for k in ("instance_map", "hand_instance_ids", "pixel_valid", "mask_available"):
+        assert torch.equal(original["annotations"][k], result["annotations"][k])
+    torch.testing.assert_close(original["rgb"], result["rgb"], rtol=0, atol=0.02)
+    directory = folder(root, video, ds.image_size, 95)
+    files = sorted(directory.glob("*.jpg"))
+    files[0].write_bytes(files[1].read_bytes())
+    with pytest.warns(UserWarning, match="Offline EPIC miss"):
+        torch.testing.assert_close(offline[0]["rgb"], original["rgb"])
+    monkeypatch.setenv("E3A_EPIC_STRICT", "1")
+    with pytest.raises(RuntimeError, match="Invalid offline window"):
+        offline[0]
+    assert extract(job)["written"] == 1
+    torch.testing.assert_close(offline[0]["rgb"], result["rgb"])
+    assert not (tmp_path / "unused" / "epic").exists()
+    assert folder(root, video, (512, 512), 95) != directory
+
+
+def test_epic_timestamp_drift_rejected():
+    from e3a.data.video import check_epic_position
+
+    class Skipped:
+        def getBackendName(self):
+            return "FFMPEG"
+
+        def get(self, key):
+            return 42
+
+    with pytest.raises(OSError, match="alignment mismatch"):
+        check_epic_position(Skipped(), 41)
+
+
+def test_offline_early_eof_preserves_numbers(unified_clip, tmp_path):
+    from e3a.data.epic_frames import extract, read_window
+
+    ds = build_dataset(unified_clip, "train")
+    video = ds.windows[0].frames[0].path
+    root = tmp_path / "frames"
+    result = extract((root, video, ds.image_size, 95, [3, 24, 25, 28], 0))
+    assert result["missing"] == 2 and "frame 25" in result["problem"]
+    frames, _ = read_window(root, video, ds.image_size, 95, [23, 2])
+    assert frames[0].mean() > frames[1].mean()
+    with pytest.raises(FileNotFoundError):
+        read_window(root, video, ds.image_size, 95, [24])

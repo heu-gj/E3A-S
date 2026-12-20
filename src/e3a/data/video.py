@@ -86,6 +86,18 @@ def read_frames(
     return read_frames_with_layout(path, indices, image_size, depth=depth)[0]
 
 
+def check_epic_position(capture, index):
+    # CAP_PROP_PTS is expressed in frame periods on the FFmpeg backend.
+    pts = capture.get(cv2.CAP_PROP_PTS)
+    position = capture.get(cv2.CAP_PROP_POS_FRAMES)
+    if capture.getBackendName() != "FFMPEG" or not (
+        abs(pts - index) < 0.5 and abs(position - 1 - index) < 0.5
+    ):
+        raise OSError(
+            f"EPIC alignment mismatch at frame {index + 1}: pts={pts}, position={position}"
+        )
+
+
 def read_frames_with_layout(
     path: Path,
     indices: Sequence[int],
@@ -93,6 +105,7 @@ def read_frames_with_layout(
     *,
     depth: bool = False,
     preroll: int = 0,
+    check_epic: bool = False,
 ) -> tuple[np.ndarray, Letterbox]:
     capture = cv2.VideoCapture(str(path))
     frames = []
@@ -119,6 +132,8 @@ def read_frames_with_layout(
             ok, frame = capture.read()
             if not ok:
                 raise OSError(f"Could not decode frame {index} of {path}")
+            if check_epic:
+                check_epic_position(capture, index)
             if depth:
                 if frame.ndim == 3 and frame.shape[-1] == 1:
                     frame = frame[..., 0]

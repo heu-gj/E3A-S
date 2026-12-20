@@ -2,6 +2,8 @@ import bisect
 import csv
 import json
 import math
+import os
+import warnings
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +16,7 @@ from torch.utils.data import Dataset
 
 from ...config import DataConfig
 from ..cache import cached_arrays
+from ..epic_frames import read_window
 from ..grounding import Grounding, read_links, resolve_grounding
 from ..video import Letterbox, read_frames_with_layout, video_info
 from .hoi4d_annotations import ActionSegment
@@ -254,6 +257,10 @@ class VISORDataset(Dataset):
             )
         root = Path(config.root).expanduser() if config.root is not None else None
         epic_protocol = config.source == "epic_visor"
+        self.frame_root = os.environ.get("E3A_EPIC_FRAMES") if epic_protocol else None
+        self.frame_quality = (
+            int(os.environ.get("E3A_JPEG_QUALITY", "95")) if self.frame_root else None
+        )
         self.skip_bad_rgb = epic_protocol and split in ("train", "val") and config.epic_skip_bad_rgb
         self.dense_rgb = config.epic_rgb_root is not None
         self.separate_hands = separate_hands
@@ -543,19 +550,42 @@ class VISORDataset(Dataset):
             indices = [frame.index - 1 for frame in window.frames]
 
             def decode():
-                rgb, fit = read_frames_with_layout(media, indices, self.image_size)
+                rgb, fit = read_frames_with_layout(
+                    media,
+                    indices,
+                    self.image_size,
+                    **({"check_epic": True} if self.frame_root else {}),
+                )
                 return rgb, np.asarray(fit.source)
 
             try:
-                decoded, original = cached_arrays(
-                    "epic", [media], (indices, self.image_size), decode
-                )
+                if self.frame_root:
+                    try:
+                        decoded, original = read_window(
+                            self.frame_root, media, self.image_size, self.frame_quality, indices
+                        )
+                    except (OSError, ValueError, TypeError, IndexError, KeyError, cv2.error) as err:
+                        if os.environ.get("E3A_EPIC_STRICT") == "1":
+                            raise RuntimeError(f"Invalid offline window {media} {indices}") from err
+                        warnings.warn(
+                            f"Offline EPIC miss for {media.stem}: {err}. Using checked MP4.",
+                            stacklevel=2,
+                        )
+                        decoded, original = decode()
+                else:
+                    decoded, original = cached_arrays(
+                        "epic", [media], (indices, self.image_size), decode
+                    )
                 layout = Letterbox(tuple(map(int, original)), self.image_size or decoded.shape[1:3])
             except (OSError, cv2.error):
                 # Reopen and start earlier in case the original seek landed on a bad GOP.
                 try:
                     decoded, layout = read_frames_with_layout(
-                        media, indices, self.image_size, preroll=120
+                        media,
+                        indices,
+                        self.image_size,
+                        preroll=120,
+                        check_epic=bool(self.frame_root),
                     )
                 except (OSError, cv2.error) as exc:
                     if not self.skip_bad_rgb or not media.is_file():

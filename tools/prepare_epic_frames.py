@@ -1,0 +1,226 @@
+"""Plan, benchmark and optionally materialize the exact EPIC windows used by E3A."""
+
+import argparse
+import json
+import os
+import random
+import shutil
+import tempfile
+import time
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from statistics import median
+
+import cv2
+import numpy as np
+
+from e3a.artifacts import atomic_output
+from e3a.config import load_config
+from e3a.data.epic_frames import digest, extract, folder, lookup, read_window
+from e3a.data.loader import build_dataset
+from e3a.data.video import read_frames_with_layout
+from e3a.experiments import data_sources
+
+GIB = 1024**3
+
+
+def plan(experiment):
+    cfg = load_config(
+        Path(__file__).resolve().parents[1] / "configs", overrides=[f"experiment={experiment}"]
+    )
+    cfg = data_sources(cfg)["epic"]
+    windows = defaultdict(list)
+    for split in ("train", "val"):
+        ds = build_dataset(cfg, split)
+        print(split, len(ds.windows), "windows", flush=True)
+        for window in ds.windows:
+            video = window.frames[0].path
+            if video.suffix.lower() != ".mp4" or any(f.path != video for f in window.frames):
+                raise ValueError(f"Expected single-video MP4 windows, got {video}")
+            windows[video].append(tuple(f.index for f in window.frames))
+    return tuple(cfg.data.image_size), windows
+
+
+def numbers(windows):
+    return sorted({n for window in windows for n in window})
+
+
+def compare(job, windows, bench=False):
+    root, video, size, quality, _, _ = job
+    directory = folder(root, video, size, quality)
+    source, records = lookup(directory)
+    timings = []
+    for window in windows:
+        indices = [n - 1 for n in window]
+        start = time.perf_counter()
+        ref, layout = read_frames_with_layout(video, indices, size, check_epic=True)
+        mp4 = time.perf_counter() - start
+        if layout.source != source or any(
+            digest(frame) != records[str(n)][1] for frame, n in zip(ref, window, strict=True)
+        ):
+            raise ValueError(f"Sequential/seek mismatch {video} {window}")
+        start = time.perf_counter()
+        jpg, _ = read_window(root, video, size, quality, indices)
+        elapsed = time.perf_counter() - start
+        if bench:
+            # Same uncompressed NPZ layout as cached_arrays, local to this filesystem.
+            with tempfile.TemporaryFile(dir=root) as f:
+                np.savez(f, rgb=ref, extra=np.asarray(source))
+                f.seek(0)
+                start = time.perf_counter()
+                with np.load(f, allow_pickle=False) as archive:
+                    _ = archive["rgb"], archive["extra"]
+                hot = time.perf_counter() - start
+            timings.append(
+                (
+                    mp4,
+                    elapsed,
+                    hot,
+                    float(cv2.absdiff(ref.reshape(-1, 3), jpg.reshape(-1, 3)).mean()),
+                )
+            )
+    return timings
+
+
+def full_video(job, checks):
+    result = extract(job)
+    if not result["missing"]:
+        compare(job, checks)
+    else:
+        # A bad GOP can prevent sequential decoding of the rest of the video.
+        # Keep the usable prefix. Never shift the numbering to fill the gap.
+        root, video, size, quality, wanted, _ = job
+        _, records = lookup(folder(root, video, size, quality))
+        result["missing_numbers"] = [i for i in wanted if str(i) not in records]
+        compare(job, [w for w in checks if all(str(i) in records for i in w)])
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["plan", "pilot", "auto", "build"], default="plan")
+    parser.add_argument("--experiment", default="epic_v31")
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=os.getenv("E3A_EPIC_FRAMES", "/data2/gaojia/datasets/E3A_CACHE/epic_frames"),
+    )
+    parser.add_argument(
+        "--quality",
+        type=int,
+        choices=range(90, 101),
+        default=int(os.getenv("E3A_JPEG_QUALITY", "95")),
+    )
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--reserve-gib", type=int, default=180)
+    args = parser.parse_args()
+    if not 90 <= args.quality <= 100:
+        parser.error("JPEG quality must be between 90 and 100")
+    if args.workers < 1 or args.reserve_gib < 1:
+        parser.error("workers and reserve-gib must be positive")
+    os.environ.setdefault("EPIC_RGB_ROOT", "/data2/gaojia/datasets/EPIC-KITCHENS")
+    os.environ.setdefault(
+        "EPIC_ANNOTATIONS", "/data2/gaojia/code/epic-kitchen/epic-kitchens-100-annotations"
+    )
+    os.environ.setdefault("VISOR_ROOT", "/data2/gaojia/datasets/EPIC-VISOR/VISOR")
+    os.environ.setdefault("OPENCV_FFMPEG_READ_ATTEMPTS", "65536")
+    cv2.setNumThreads(1)
+    size, windows = plan(args.experiment)
+    root = args.root.expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    reserve = args.reserve_gib * GIB
+    videos = sorted(windows)
+    total = sum(len(numbers(w)) for w in windows.values())
+    if not total:
+        parser.error("No EPIC frames selected")
+    print(
+        f"{size} videos={len(videos)} unique_frames={total} free={shutil.disk_usage(root).free / GIB:.1f} GiB",
+        flush=True,
+    )
+    if args.mode == "plan":
+        return
+
+    def job(video, subset):
+        return root, video, size, args.quality, numbers(subset), reserve
+
+    report = {
+        "experiment": args.experiment,
+        "size": size,
+        "quality": args.quality,
+        "unique_frames": total,
+        "videos": [],
+    }
+
+    def save():
+        with atomic_output(root / f"{args.experiment}_{args.quality}_{args.mode}.json") as tmp:
+            tmp.write_text(json.dumps(report, indent=2))
+
+    rng = random.Random(31)
+    if args.mode in ("pilot", "auto"):
+        samples = []
+        count = used = 0
+        for video in rng.sample(videos, min(6, len(videos))):
+            subset = sorted(windows[video])[:4]
+            pilot = job(video, subset)
+            result = extract(pilot)
+            if result["missing"]:
+                raise RuntimeError(result)
+            samples.extend(compare(pilot, subset, True))
+            count += result["requested"]
+            used += result["bytes"]
+        mp4, jpeg, npz, mae = map(median, zip(*samples, strict=True))
+        estimated = used / count * total
+        report["pilot"] = {
+            "windows": len(samples),
+            "mp4_ms": mp4 * 1000,
+            "jpeg_ms": jpeg * 1000,
+            "hot_npz_ms": npz * 1000,
+            "median_rgb_mae": mae,
+            "estimated_gib": estimated / GIB,
+            "speedup_vs_mp4": mp4 / jpeg,
+        }
+        save()
+        print("Pilot", json.dumps(report["pilot"]), flush=True)
+        if args.mode == "pilot":
+            return
+        if jpeg >= mp4 or estimated * 1.25 + reserve > shutil.disk_usage(root).free:
+            raise SystemExit(
+                "Auto stopped: no median JPEG speedup over direct MP4 or insufficient estimated free space. See pilot report."
+            )
+    start = time.monotonic()
+    done = used = missing = 0
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        pending = {}
+        for video in videos:
+            ordered = sorted(windows[video])
+            checks = sorted({ordered[0], rng.choice(ordered), ordered[-1]})
+            pending[pool.submit(full_video, job(video, ordered), checks)] = video
+        for future in as_completed(pending):
+            try:
+                result = future.result()
+            except Exception:
+                for task in pending:
+                    task.cancel()
+                report["failed_video"] = str(pending[future])
+                save()
+                raise
+            report["videos"].append(result)
+            done += result["requested"]
+            used += result["bytes"]
+            missing += result["missing"]
+            rate = done / max(time.monotonic() - start, 0.001)
+            print(
+                f"{len(report['videos'])}/{len(videos)} {done}/{total} {rate:.1f} frames/s ETA {(total - done) / rate / 60:.1f} min {used / GIB:.2f} GiB missing={missing} {pending[future].stem} {result['problem'] or ''}",
+                flush=True,
+            )
+            save()
+    if missing:
+        raise SystemExit(
+            f"{missing} frames unavailable. Inspect the report before training. No neighboring frames substituted."
+        )
+    print(f"Ready. Set E3A_EPIC_FRAMES={root} E3A_JPEG_QUALITY={args.quality} E3A_EPIC_STRICT=1")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,51 @@
+# Checked offline EPIC RGB for E3A
+
+Use the same checkout, Python environment, EPIC roots, optional verified frame
+mapping and experiment during preparation and training. Keep the original MP4s.
+The dataset uses their metadata to build the exact window plan. Do not point
+EPIC_RGB_ROOT at this cache or mix these images with VISOR annotations.
+
+```bash
+export E3A_EPIC_FRAMES=/data2/gaojia/datasets/E3A_CACHE/epic_frames
+export E3A_JPEG_QUALITY=95
+python -u tools/prepare_epic_frames.py --mode auto --workers 4 --reserve-gib 180
+```
+
+The default experiment is epic_v31. Plan mode only counts frames. Pilot mode
+extracts up to four early windows from each of six seeded videos. It times
+direct MP4, checked JPEG and a temporary hot uncompressed NPZ on the same
+filesystem. JPEG is lossy. The report includes median absolute RGB error on
+the 0–255 scale. This is a reader benchmark, not end-to-end training speed.
+Auto mode proceeds only if median JPEG latency beats direct video and projected
+size times 1.25 fits above the reserve. The reserve allows for EntitySeg and
+checkpoints. Build mode skips the pilot but still checks space while writing.
+Partial runs may count existing JPEGs again in auto estimates. Inspect free
+space before using build mode.
+
+Frames are numbered from one using the existing observation windows. Each
+requested frame must match the OpenCV FFmpeg position and PTS in frame
+periods. Variable-rate streams or offsets may be rejected. For each complete
+video, first, seeded random and last windows are cross-checked by comparing
+pre-JPEG RGB hashes from sequential decoding to independent MP4 seeks.
+Only fitted content is encoded. The original letterbox placement is restored
+when reading. Each read checks JPEG bytes against the index. The source path,
+size, mtime, canvas, quality and OpenCV version identify the cache. New frame
+schedules reuse exact matches. JPEG files and index updates are atomic.
+Rerun to repair invalid entries and resume from published entries.
+
+Check the JSON report in the root and wait for Ready before strict training.
+Missing or shifted frames are never filled with adjacent frames. A broken
+stream can leave the remaining suffix unavailable. The tool reports those
+frame numbers and exits unsuccessfully. Repair the source and rerun.
+The checks preserve E3A's existing timing, not the correctness of external
+annotation mappings.
+
+```bash
+E3A_EPIC_STRICT=1 CUDA_VISIBLE_DEVICES=0,1 E3A_BATCH=2 E3A_WORKERS=3 \
+  E3A_INIT=outputs/epic_v22_bs4/last.pt bash tools/train_v31.sh
+```
+
+With E3A_EPIC_FRAMES set, EPIC skips NPZ entirely. Strict mode rejects missing
+or corrupt JPEGs. Without strict mode the full window falls back to checked
+MP4 and the existing decode-error policy applies. Unset E3A_EPIC_FRAMES to
+restore original NPZ behavior. Neither path deletes old caches or archives.
