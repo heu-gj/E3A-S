@@ -120,6 +120,7 @@ class ModelConfig:
     multiscale_masks: bool = False
     mask_quality: bool = False
     entity_v2: bool = False
+    detail_ownership: bool = False
     geometry_ownership: bool = False
     interaction_pointer: bool = False
     instance_competition: bool = False

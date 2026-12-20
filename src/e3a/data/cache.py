@@ -29,6 +29,8 @@ def cached_arrays(kind, files, options, build):
                 return archive["rgb"], archive["extra"]
         except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile):
             warnings.warn(f"Rebuilding unreadable cache entry {path}", stacklevel=2)
+    if os.environ.get("E3A_CACHE_READ_ONLY") == "1":
+        return build()
     rgb, extra = build()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -350,6 +350,7 @@ def train(
         if model_metadata(
             replace(
                 previous,
+                detail_ownership=architecture.detail_ownership,
                 geometry_ownership=architecture.geometry_ownership,
                 interaction_pointer=architecture.interaction_pointer,
                 instance_competition=architecture.instance_competition,
@@ -423,11 +424,20 @@ def train(
     if warm is not None:
         missing, extra = model.load_state_dict(warm["model"], strict=False)
         allowed = (
-            "entity_head.quality.",
             "entity_head.query_residual.",
             "entity_head.fusion.",
             "entity_head.patch_decoder.",
         )
+        if architecture.mask_quality and not previous.mask_quality:
+            allowed += ("entity_head.quality.",)
+        if architecture.detail_ownership and not previous.detail_ownership:
+            allowed += ("entity_head.rgb_detail.",)
+            # Frame visibility replaces the old product with window existence.
+            extra = [
+                k
+                for k in extra
+                if k not in {"entity_head.present.weight", "entity_head.present.bias"}
+            ]
         if architecture.geometry_ownership and not previous.geometry_ownership:
             allowed += ("entity_head.xyz_projection.",)
         if architecture.interaction_pointer and not previous.interaction_pointer:

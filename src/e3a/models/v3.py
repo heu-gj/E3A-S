@@ -24,12 +24,19 @@ def measure_owned(predictions, config):
     """Compute moments from the same soft assignment as appearance, at decoder resolution."""
     xyz, valid, mass = predictions.pop("ownership_grid")
     centers, good, variance = pool_centers(xyz, valid, mass.square())
-    area = ((mass >= config.mask_threshold) & valid.unsqueeze(2)).sum((-2, -1))
-    visible = (
-        good
-        & (area > 0)
-        & (predictions["visibility_logits"].sigmoid() >= config.visibility_threshold)
-    )
+    if "instance_score_logits" in predictions:
+        # Use soft effective area on valid rays. Require at least one foreground
+        # winner against background to exclude diffuse, unsupported slots.
+        owned = predictions.pop("owned_foreground")
+        area = (mass * valid.unsqueeze(2)).sum((-2, -1))
+        visible = good & (owned & valid.unsqueeze(2)).any(dim=(-2, -1))
+    else:
+        area = ((mass >= config.mask_threshold) & valid.unsqueeze(2)).sum((-2, -1))
+        visible = (
+            good
+            & (area > 0)
+            & (predictions["visibility_logits"].sigmoid() >= config.visibility_threshold)
+        )
     h, w = predictions["mask_logits"].shape[-2:]
     predictions.update(
         entity_centers_3d=centers.masked_fill(~visible[..., None], 0),

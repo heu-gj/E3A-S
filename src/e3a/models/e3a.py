@@ -42,6 +42,8 @@ class E3A(nn.Module):
             raise ValueError("Reserve zero or two hand queries and at least one object query.")
         if (config.instance_competition or config.spatial_penalty) and not config.entity_v2:
             raise ValueError("Instance competition and spatial penalty require V2")
+        if config.detail_ownership and not (config.geometry_ownership and config.mask_quality):
+            raise ValueError("Detail ownership requires geometry ownership and mask quality")
         if config.geometry_ownership and not (
             config.entity_v2
             and config.instance_competition
@@ -114,7 +116,7 @@ class E3A(nn.Module):
                 or config.memory.enabled
                 or config.coarse_masks
                 or config.refine_masks
-                or config.mask_quality
+                or (config.mask_quality and not config.detail_ownership)
                 or config.multiscale_masks
             ):
                 raise ValueError(
@@ -242,6 +244,7 @@ class E3A(nn.Module):
         use_memory: bool | None = None,
         view_indices: Tensor | None = None,
         segment_actions: bool = True,
+        object_slots_only: Tensor | None = None,
     ) -> tuple[dict[str, Tensor], EntityMemory | None]:
         """Predict scene geometry and entities for one window."""
         if frame_timestamps_sec.ndim != 2 or frame_timestamps_sec.shape != rgb.shape[:2]:
@@ -382,6 +385,8 @@ class E3A(nn.Module):
                     dense_features,
                     mask_grid,
                     rgb.shape[-2:],
+                    rgb=rgb,
+                    object_slots_only=object_slots_only,
                     geometry=predictions
                     if self.config.spatial_penalty or self.config.geometry_ownership
                     else None,
@@ -546,16 +551,24 @@ class E3A(nn.Module):
         if self.config.geometry_ownership and not self.training:
             # Only the final output is discretized. Never re-pool resolved masks for forecasting.
             raw, vis = predictions["mask_logits"], predictions["visibility_logits"]
-            masks, visible = resolve_instances(
-                raw, vis, geometry.visibility_threshold, ownership=True
+            score = predictions.get("instance_score_logits", vis)
+            masks, selected = resolve_instances(
+                raw,
+                score,
+                geometry.visibility_threshold,
+                ownership=not self.config.detail_ownership,
+                pixel_only=self.config.detail_ownership,
             )
+            kept = selected.sigmoid() >= geometry.visibility_threshold
+            visible = vis.masked_fill(~kept, -20.0)
+            if self.config.detail_ownership:
+                predictions["instance_score_logits"] = selected
             predictions.update(
                 raw_mask_logits=raw,
                 raw_visibility_logits=vis,
                 mask_logits=masks,
                 visibility_logits=visible,
             )
-            kept = visible.sigmoid() >= geometry.visibility_threshold
             predictions["hand_visible"] = kept[..., :2]
             predictions["entity_center_valid"] = predictions["entity_center_valid"] & kept
             if "future_target_logits" in predictions:

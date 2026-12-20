@@ -45,6 +45,7 @@ def checkpoint_model_config(config: ModelConfig, saved: dict) -> ModelConfig:
         multiscale_masks=False,
         mask_quality=False,
         entity_v2=False,
+        detail_ownership=False,
         geometry_ownership=False,
         interaction_pointer=False,
         instance_competition=False,

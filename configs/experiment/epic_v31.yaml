@@ -1,0 +1,25 @@
+# @package _global_
+defaults:
+  - epic_v3
+  - _self_
+
+model:
+  detail_ownership: true
+  mask_quality: true
+data:
+  image_size: [576, 1024]
+sources:
+  entity:
+    entityseg_buckets:
+      - [448, 1024]
+      - [576, 1024]
+      - [672, 896]
+      - [768, 768]
+      - [896, 672]
+      - [1024, 576]
+      - [1024, 448]
+training:
+  accumulation_steps: 4
+  loss:
+    mask_quality: 1.0
+output_dir: outputs/epic_v31

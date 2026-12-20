@@ -5,6 +5,9 @@ import torch
 
 def mask_scores(outputs, config):
     visibility = outputs["visibility_logits"].float().sigmoid()
+    if "instance_score_logits" in outputs:
+        rank = outputs["instance_score_logits"].float().sigmoid()
+        return visibility, rank >= max(config.visibility_threshold, config.min_mask_score), rank
     active = visibility >= config.visibility_threshold
     if "entity_observed" in outputs:
         active &= outputs["entity_observed"]

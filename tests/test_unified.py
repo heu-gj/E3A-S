@@ -691,6 +691,18 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
                 updated = load_checkpoint(cfg.output_dir / "last.pt")["model"]
                 for key in ("entity_head.xyz_projection.weight", "anticipation_head.pointer.weight"):
                     assert updated[key].isfinite().all() and updated[key].abs().sum() > 0
+                v31 = load_config(ROOT / "configs", overrides=["experiment=epic_v31"])
+                cfg.model.detail_ownership = v31.model.detail_ownership
+                cfg.model.mask_quality = v31.model.mask_quality
+                cfg.training.loss.mask_quality = v31.training.loss.mask_quality
+                cfg.output_dir = tmp_path / "v31"
+                result31 = train(cfg)
+                for source in ("entity", "visor"):
+                    assert result31.epochs[0].source_loss_counts[source]["mask_quality"] > 0
+                updated = load_checkpoint(cfg.output_dir / "last.pt")["model"]
+                for key in ("entity_head.rgb_detail.4.weight", "entity_head.quality.2.weight"):
+                    assert updated[key].isfinite().all() and updated[key].abs().sum() > 0
+                assert "entity_head.present.weight" not in updated
             if upgrade == "epic_v2":
                 # V2.1 can warm-start from V2 with no manual links or extra weights.
                 cfg.model.instance_competition = True

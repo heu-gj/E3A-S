@@ -6,7 +6,7 @@ from torch.nn import functional as F
 
 
 @torch.no_grad()
-def resolve_instances(logits, visibility, threshold=0.5, *, ownership=False):
+def resolve_instances(logits, visibility, threshold=0.5, *, ownership=False, pixel_only=False):
     """Resolve confident visible surfaces only. Inputs are B,T,Q,H,W and B,T,Q."""
     outputs, scores = [], []
     for masks, vis in zip(logits.flatten(0, 1), visibility.flatten(0, 1), strict=True):
@@ -36,7 +36,11 @@ def resolve_instances(logits, visibility, threshold=0.5, *, ownership=False):
         hand_pixels = support[:2].any(0)
         support[2:] &= ~hand_pixels
         support[2:] &= (support[2:].sum(1) * 5 > area[2:])[:, None]
-        confidence = flat_logits if ownership else flat_logits.sigmoid() * vis.sigmoid()[:, None]
+        confidence = (
+            flat_logits
+            if ownership or pixel_only
+            else flat_logits.sigmoid() * vis.sigmoid()[:, None]
+        )
         owner = confidence.masked_fill(~support, -1).argmax(0)
         support &= ids[:, None] == owner
         outputs.append(masks.masked_fill(~support.view_as(masks), -20))
@@ -106,14 +110,38 @@ class WindowDecoder(nn.Module):
         self.norm = nn.LayerNorm(d)
         self.mask = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 64))
         self.state = nn.LayerNorm(d)
-        self.present = nn.Linear(d, 1)
+        self.present = None if cfg.detail_ownership else nn.Linear(d, 1)
+        self.rgb_detail = None
+        if cfg.detail_ownership:
+            self.rgb_detail = nn.Sequential(
+                nn.PixelUnshuffle(4),
+                nn.Conv2d(48, 32, 3, padding=1, bias=False),
+                nn.GroupNorm(4, 32),
+                nn.GELU(),
+                nn.Conv2d(32, 64, 1, bias=False),
+            )
+            nn.init.zeros_(self.rgb_detail[-1].weight)
+            self.quality = nn.Sequential(nn.Linear(d, 64), nn.GELU(), nn.Linear(64, 1))
+            nn.init.zeros_(self.quality[-1].weight)
+            nn.init.zeros_(self.quality[-1].bias)
         self.visible = nn.Linear(d, 1)
         self.box = nn.Linear(d, 4)
         self.xyz_projection = nn.Linear(3, 64, bias=False) if cfg.geometry_ownership else None
         if self.xyz_projection is not None:
             nn.init.zeros_(self.xyz_projection.weight)
 
-    def forward(self, queries, time, dense, patches, size, *, geometry=None):
+    def forward(
+        self,
+        queries,
+        time,
+        dense,
+        patches,
+        size,
+        *,
+        geometry=None,
+        rgb=None,
+        object_slots_only=None,
+    ):
         b, t = dense.shape[:2]
         pixels = self.pixel_projection(dense.flatten(0, 1).float())
         patch = self.patch_projection(patches.float()).permute(0, 3, 1, 2)
@@ -125,6 +153,13 @@ class WindowDecoder(nn.Module):
 
             xyz, valid, position = geometry_grid(geometry, pixels.shape[-2:])
             pixels = pixels + self.xyz_projection(position).flatten(0, 1).permute(0, 3, 1, 2)
+        disabled = None
+        if self.rgb_detail is not None:
+            pixels = pixels + self.rgb_detail(rgb.flatten(0, 1).float())
+            if object_slots_only is not None:
+                disabled = object_slots_only.to(pixels.device).bool().reshape(b, 1) & (
+                    torch.arange(queries.shape[-2], device=pixels.device)[None] < 2
+                )
         q = queries.expand(b, -1, -1)
         masks = []
         memories = {}
@@ -147,7 +182,7 @@ class WindowDecoder(nn.Module):
                 prev = F.adaptive_avg_pool2d(masks[-1].detach(), (h, w))
                 bias = prev.unflatten(0, (b, t)).transpose(1, 2).flatten(2)
                 bias = bias.sigmoid().clamp_min(0.05).log().repeat_interleave(self.heads, 0)
-            q = layer(q, memory.flatten(1, 2), memory_mask=bias)
+            q = layer(q, memory.flatten(1, 2), memory_mask=bias, tgt_key_padding_mask=disabled)
             tokens = self.norm(q)
             masks.append(
                 torch.einsum(
@@ -169,6 +204,8 @@ class WindowDecoder(nn.Module):
                 )
                 cost = spatial_cost(masks[-2], xyz, valid, depth)
             low = low - self.spatial_penalty * cost
+        if self.rgb_detail is not None:
+            return self._detail_readout(masks, tokens, pixels, time, xyz, valid, disabled, size)
         if self.competition:
             pooled, support = pool_instances(low, pixels, with_support=True)
         else:
@@ -226,3 +263,49 @@ class WindowDecoder(nn.Module):
                 out.update(entity_tokens=states, boxes_cxcywh=self.box(states).sigmoid())
         out.update(mask_logits=logits, visibility_logits=vis)
         return out
+
+    def _detail_readout(self, masks, tokens, pixels, time, xyz, valid, disabled, size):
+        from .v3 import ownership_scores
+
+        b, t = time.shape[:2]
+        low = masks[-1].unflatten(0, (b, t))
+        if disabled is not None:
+            low = low.masked_fill(disabled[:, None, :, None, None], -20.0)
+        # Neither visibility nor quality participates in the pixel softmax.
+        bias = low.new_zeros(low.shape[:3])
+        if disabled is not None:
+            bias = bias.masked_fill(disabled[:, None], -torch.inf)
+        scores = ownership_scores(low.flatten(0, 1), bias.flatten(0, 1))
+        mass = scores.softmax(1)[:, :-1]
+        owner = scores.argmax(1, keepdim=True)
+        foreground = (
+            owner == torch.arange(mass.shape[1], device=mass.device)[None, :, None, None]
+        ) & (low.flatten(0, 1) > 0)
+        weights = F.normalize(mass.flatten(2), p=1, dim=-1, eps=1.0)
+        pooled = weights.to(pixels) @ pixels.flatten(2).transpose(1, 2)
+        states = self.state(
+            tokens[:, None] + self.lift(pooled).unflatten(0, (b, t)) + time[:, :, None]
+        )
+        vis = self.visible(states).squeeze(-1)
+        quality = self.quality(states).squeeze(-1)
+        if disabled is not None:
+            vis = vis.masked_fill(disabled[:, None], -20.0)
+            quality = quality.masked_fill(disabled[:, None], -20.0)
+        # Dedicated hand slots retain their own gate. Rank objects by an equal
+        # blend of visibility and estimated IoU, not a product of probabilities.
+        rank = (vis.float().sigmoid() + quality.float().sigmoid()) * 0.5
+        score = torch.cat((vis[:, :, :2], torch.logit(rank[:, :, 2:], eps=1e-6)), dim=2)
+        return {
+            "entity_tokens": states,
+            "boxes_cxcywh": self.box(states).sigmoid(),
+            "aux_mask_logits": torch.stack(masks[:-1], 1).unflatten(0, (b, t)),
+            "ownership_bias": bias,
+            "ownership_grid": (xyz, valid, mass.unflatten(0, (b, t))),
+            "owned_foreground": foreground.unflatten(0, (b, t)),
+            "mask_logits": F.interpolate(
+                low.flatten(0, 1), size, mode="bilinear", align_corners=False
+            ).unflatten(0, (b, t)),
+            "visibility_logits": vis,
+            "mask_quality_logits": quality,
+            "instance_score_logits": score,
+        }

@@ -15,6 +15,8 @@ def forward_window(
 ):
     """Apply a window and exclude previously scored frames in a paired episode."""
     options = {}
+    if getattr(getattr(model, "config", None), "detail_ownership", False):
+        options["object_slots_only"] = window.get("annotations", {}).get("object_slots_only")
     if memory is not None:
         options["memory"] = memory
     if forecast_context is not None:
