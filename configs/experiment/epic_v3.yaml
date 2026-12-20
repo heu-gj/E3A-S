@@ -1,0 +1,10 @@
+# @package _global_
+defaults:
+  - epic_v22
+  - _self_
+
+model:
+  geometry_ownership: true
+  interaction_pointer: true
+  spatial_penalty: 0.0
+output_dir: outputs/epic_v3

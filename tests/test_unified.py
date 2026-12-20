@@ -680,6 +680,17 @@ def test_entityseg_shards_and_joint_training(unified_clip, tmp_path, monkeypatch
                         for k in current
                         if k.startswith(prefix)
                     ), prefix
+                v3 = load_config(ROOT / "configs", overrides=["experiment=epic_v3"])
+                cfg.model.geometry_ownership = v3.model.geometry_ownership
+                cfg.model.interaction_pointer = v3.model.interaction_pointer
+                cfg.model.spatial_penalty = v3.model.spatial_penalty
+                cfg.training.initialize_from = cfg.output_dir / "last.pt"
+                cfg.output_dir = tmp_path / "v3"
+                result3 = train(cfg)
+                assert result3.epochs[0].source_loss_counts["epic"]["future_target"] == 1
+                updated = load_checkpoint(cfg.output_dir / "last.pt")["model"]
+                for key in ("entity_head.xyz_projection.weight", "anticipation_head.pointer.weight"):
+                    assert updated[key].isfinite().all() and updated[key].abs().sum() > 0
             if upgrade == "epic_v2":
                 # V2.1 can warm-start from V2 with no manual links or extra weights.
                 cfg.model.instance_competition = True

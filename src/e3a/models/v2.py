@@ -6,11 +6,14 @@ from torch.nn import functional as F
 
 
 @torch.no_grad()
-def resolve_instances(logits, visibility, threshold=0.5):
+def resolve_instances(logits, visibility, threshold=0.5, *, ownership=False):
     """Resolve confident visible surfaces only. Inputs are B,T,Q,H,W and B,T,Q."""
     outputs, scores = [], []
     for masks, vis in zip(logits.flatten(0, 1), visibility.flatten(0, 1), strict=True):
-        binary = masks.flatten(1) >= 0
+        flat_logits = masks.flatten(1)
+        if ownership:
+            flat_logits = flat_logits + F.logsigmoid(vis.float())[:, None]
+        binary = flat_logits >= 0
         area = binary.sum(1)
         active = (area > 0) & (vis.sigmoid() >= threshold)
         flat = binary.float()
@@ -33,7 +36,7 @@ def resolve_instances(logits, visibility, threshold=0.5):
         hand_pixels = support[:2].any(0)
         support[2:] &= ~hand_pixels
         support[2:] &= (support[2:].sum(1) * 5 > area[2:])[:, None]
-        confidence = masks.flatten(1).sigmoid() * vis.sigmoid()[:, None]
+        confidence = flat_logits if ownership else flat_logits.sigmoid() * vis.sigmoid()[:, None]
         owner = confidence.masked_fill(~support, -1).argmax(0)
         support &= ids[:, None] == owner
         outputs.append(masks.masked_fill(~support.view_as(masks), -20))
@@ -106,6 +109,9 @@ class WindowDecoder(nn.Module):
         self.present = nn.Linear(d, 1)
         self.visible = nn.Linear(d, 1)
         self.box = nn.Linear(d, 4)
+        self.xyz_projection = nn.Linear(3, 64, bias=False) if cfg.geometry_ownership else None
+        if self.xyz_projection is not None:
+            nn.init.zeros_(self.xyz_projection.weight)
 
     def forward(self, queries, time, dense, patches, size, *, geometry=None):
         b, t = dense.shape[:2]
@@ -114,6 +120,11 @@ class WindowDecoder(nn.Module):
         pixels = self.fuse(
             pixels + F.interpolate(patch, pixels.shape[-2:], mode="bilinear", align_corners=False)
         )
+        if self.xyz_projection is not None:
+            from .v3 import geometry_grid
+
+            xyz, valid, position = geometry_grid(geometry, pixels.shape[-2:])
+            pixels = pixels + self.xyz_projection(position).flatten(0, 1).permute(0, 3, 1, 2)
         q = queries.expand(b, -1, -1)
         masks = []
         memories = {}
@@ -173,11 +184,30 @@ class WindowDecoder(nn.Module):
         vis = a + visible - torch.logsumexp(torch.stack((a, visible, torch.zeros_like(a))), 0)
         logits = F.interpolate(low, size, mode="bilinear", align_corners=False).unflatten(0, (b, t))
         out = {
-            "entity_tokens": states,
-            "boxes_cxcywh": self.box(states).sigmoid(),
             "aux_mask_logits": torch.stack(masks[:-1], 1).unflatten(0, (b, t)),
             "entityness_logits": exists,
         }
+        if self.xyz_projection is not None:
+            from .v3 import ownership_scores
+
+            out["ownership_bias"] = F.logsigmoid(vis.float())
+            scores = ownership_scores(low, out["ownership_bias"].flatten(0, 1))
+            mass = scores.softmax(1)[:, :-1]
+            weights = F.normalize(mass.flatten(2), p=1, dim=-1, eps=1.0)
+            pooled = weights.to(pixels) @ pixels.flatten(2).transpose(1, 2)
+            states = self.state(
+                tokens[:, None] + self.lift(pooled).unflatten(0, (b, t)) + time[:, :, None]
+            )
+            out.update(
+                entity_tokens=states,
+                boxes_cxcywh=self.box(states).sigmoid(),
+                ownership_grid=(xyz, valid, mass.unflatten(0, (b, t))),
+                forecast_support=mass.flatten(2).amax(2).unflatten(0, (b, t)).clamp(0.1, 0.9999),
+                mask_logits=logits,
+                visibility_logits=vis,
+            )
+            return out
+        out.update(entity_tokens=states, boxes_cxcywh=self.box(states).sigmoid())
         if self.training and self.competition:
             # Attenuate unsupported slots for anticipation only. Keep visibility
             # supervision and matching independent of this detached estimate.

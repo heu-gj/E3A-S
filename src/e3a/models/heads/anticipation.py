@@ -41,6 +41,7 @@ class AnticipationHead(nn.Module):
         readout_heads: int = 0,
         hand_slots: int = 0,
         visibility_threshold: float = 0.5,
+        interaction_pointer: bool = False,
     ) -> None:
         super().__init__()
         self.horizon_sec = horizon_sec
@@ -51,6 +52,12 @@ class AnticipationHead(nn.Module):
         self.scene_context = nn.Linear(dim, dim)
         self.event = nn.Linear(dim, 1)
         self.target = nn.Linear(dim, 1)
+        # One dynamic interaction query per window. No additional mask or target ID.
+        self.pointer = (
+            nn.Linear((1 + hand_slots) * dim, dim, bias=False) if interaction_pointer else None
+        )
+        if self.pointer is not None:
+            nn.init.zeros_(self.pointer.weight)
         self.verb = nn.Linear(dim, num_actions)
         self.onset = nn.Linear(dim, num_actions)
         self.noun = nn.Linear(dim, num_nouns) if num_nouns else None
@@ -90,6 +97,13 @@ class AnticipationHead(nn.Module):
         scene = self.scene_context(pooled)
         candidates = torch.cat((entities, scene.unsqueeze(1)), dim=1)
         targets = self.target(candidates).squeeze(-1)
+        if self.pointer is not None:
+            # Keep left and right distinguishable through the dedicated slot embeddings.
+            hands = entities[:, : self.hand_slots] * presence[:, : self.hand_slots, None]
+            context = torch.cat((scene, hands.flatten(1)), dim=-1)
+            query = self.pointer(torch.nn.functional.layer_norm(context, (context.shape[-1],)))
+            keys = torch.nn.functional.layer_norm(candidates, (candidates.shape[-1],))
+            targets = targets + (keys * query[:, None]).sum(-1) / query.shape[-1] ** 0.5
         if self.readout is not None and target_presence is None:
             # Window-wide support allows objects that disappeared before the last frame.
             target_presence = presence

@@ -120,6 +120,8 @@ class ModelConfig:
     multiscale_masks: bool = False
     mask_quality: bool = False
     entity_v2: bool = False
+    geometry_ownership: bool = False
+    interaction_pointer: bool = False
     instance_competition: bool = False
     spatial_penalty: float = 0.0
     coarse_masks: bool = False

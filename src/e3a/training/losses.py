@@ -489,7 +489,13 @@ def compute_entity_loss(
                 logits = clip["mask_logits"][frame, :, owned].float()
                 # EntitySeg person regions can include hands with no side label.
                 start = num_hands if dense_objects else 0
-                loss = F.cross_entropy(logits[start:].T, owners[ids] - start, reduction="none")
+                scores = logits[start:].T
+                if "ownership_bias" in predictions:
+                    from ..models.v3 import ownership_scores
+
+                    bias = predictions["ownership_bias"][index, frame, start:]
+                    scores = ownership_scores(scores, bias[None])
+                loss = F.cross_entropy(scores, owners[ids] - start, reduction="none")
                 counts = (truth & owned).sum((-2, -1)).clamp_min(1)
                 sums["ownership"] = sums["ownership"] + (loss / counts[ids]).sum()
         if weights.coarse_mask:

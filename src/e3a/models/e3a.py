@@ -24,7 +24,7 @@ from .heads.anticipation import AnticipationHead
 from .heads.coarse_geometry import CoarseGeometryHead
 from .heads.forecast_history import ForecastHistory
 from .heads.relation import CompactRelationHead, EntityRelationHead
-from .v2 import WindowDecoder
+from .v2 import WindowDecoder, resolve_instances
 
 
 class E3A(nn.Module):
@@ -42,6 +42,22 @@ class E3A(nn.Module):
             raise ValueError("Reserve zero or two hand queries and at least one object query.")
         if (config.instance_competition or config.spatial_penalty) and not config.entity_v2:
             raise ValueError("Instance competition and spatial penalty require V2")
+        if config.geometry_ownership and not (
+            config.entity_v2
+            and config.instance_competition
+            and config.geometry.enabled
+            and config.geometry.soft_mask_training
+            and not config.spatial_penalty
+        ):
+            raise ValueError(
+                "Geometry ownership requires V2, competition, soft geometry and no late penalty"
+            )
+        if config.interaction_pointer and not (
+            config.entity_v2 and config.forecast_last_query and config.action_labels
+        ):
+            raise ValueError(
+                "Interaction pointer requires V2 with action labels and window readout"
+            )
         if not 0 <= config.spatial_penalty <= 4:
             raise ValueError("Spatial penalty must be in [0,4]")
         strengths = (config.mask_focus, config.query_competition)
@@ -195,6 +211,7 @@ class E3A(nn.Module):
                 readout_heads=config.entity_attention_heads if config.forecast_last_query else 0,
                 hand_slots=config.num_hand_queries,
                 visibility_threshold=geometry.visibility_threshold,
+                interaction_pointer=config.interaction_pointer,
             )
         # Keep all shared parameters initialized identically in memory-on and memory-off runs.
         self.memory_update = (
@@ -365,7 +382,9 @@ class E3A(nn.Module):
                     dense_features,
                     mask_grid,
                     rgb.shape[-2:],
-                    geometry=predictions if self.config.spatial_penalty else None,
+                    geometry=predictions
+                    if self.config.spatial_penalty or self.config.geometry_ownership
+                    else None,
                 )
             )
             entities = predictions["entity_tokens"]
@@ -401,7 +420,11 @@ class E3A(nn.Module):
             if coarse is None:
                 raise RuntimeError("Coarse geometry requires VGGT-Ω layer 11 tokens.")
             predictions.update(coarse)
-            if self.training and geometry.soft_mask_training:
+            if self.config.geometry_ownership:
+                from .v3 import measure_owned
+
+                measure_owned(predictions, geometry)
+            elif self.training and geometry.soft_mask_training:
                 measure_entities(predictions, geometry, soft=True)
             else:
                 measure_entities(predictions, geometry)
@@ -498,6 +521,9 @@ class E3A(nn.Module):
                     + support.log()
                     - torch.logaddexp(torch.zeros_like(vis), vis + torch.log1p(-support))
                 )
+            if self.config.geometry_ownership:
+                # Support is a soft prior. Only the final resolved masks decide eligibility.
+                target_presence = visibility.sigmoid().amax(1)
             temporal_context = None
             if self.forecast_history is not None and view_indices is None:
                 forecast_features, visibility, temporal_context = self.forecast_history(
@@ -517,4 +543,24 @@ class E3A(nn.Module):
                     temporal_context=temporal_context,
                 )
             )
+        if self.config.geometry_ownership and not self.training:
+            # Only the final output is discretized. Never re-pool resolved masks for forecasting.
+            raw, vis = predictions["mask_logits"], predictions["visibility_logits"]
+            masks, visible = resolve_instances(
+                raw, vis, geometry.visibility_threshold, ownership=True
+            )
+            predictions.update(
+                raw_mask_logits=raw,
+                raw_visibility_logits=vis,
+                mask_logits=masks,
+                visibility_logits=visible,
+            )
+            kept = visible.sigmoid() >= geometry.visibility_threshold
+            predictions["hand_visible"] = kept[..., :2]
+            predictions["entity_center_valid"] = predictions["entity_center_valid"] & kept
+            if "future_target_logits" in predictions:
+                target = predictions["future_target_logits"]
+                predictions["future_target_logits"] = torch.cat(
+                    (target[:, :-1].masked_fill(~kept.any(1), -torch.inf), target[:, -1:]), dim=1
+                )
         return predictions, memory

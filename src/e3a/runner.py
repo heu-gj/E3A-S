@@ -350,6 +350,8 @@ def train(
         if model_metadata(
             replace(
                 previous,
+                geometry_ownership=architecture.geometry_ownership,
+                interaction_pointer=architecture.interaction_pointer,
                 instance_competition=architecture.instance_competition,
                 spatial_penalty=architecture.spatial_penalty,
                 mask_quality=architecture.mask_quality,
@@ -426,6 +428,10 @@ def train(
             "entity_head.fusion.",
             "entity_head.patch_decoder.",
         )
+        if architecture.geometry_ownership and not previous.geometry_ownership:
+            allowed += ("entity_head.xyz_projection.",)
+        if architecture.interaction_pointer and not previous.interaction_pointer:
+            allowed += ("anticipation_head.pointer.",)
         if extra or any(not k.startswith(allowed) for k in missing):
             raise ValueError(f"Incompatible initialization weights: {missing}, {extra}")
         if not rank():
