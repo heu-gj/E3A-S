@@ -31,6 +31,7 @@ def plan(experiment):
     )
     cfg = data_sources(cfg)["epic"]
     windows = defaultdict(list)
+    cutoffs = defaultdict(list)
     for split in ("train", "val"):
         ds = build_dataset(cfg, split)
         print(split, len(ds.windows), "windows", flush=True)
@@ -39,7 +40,10 @@ def plan(experiment):
             if video.suffix.lower() != ".mp4" or any(f.path != video for f in window.frames):
                 raise ValueError(f"Expected single-video MP4 windows, got {video}")
             windows[video].append(tuple(f.index for f in window.frames))
-    return tuple(cfg.data.image_size), windows
+            cutoffs[video].append(
+                (window.frames[-1].index, window.protocol_cutoff, window.narration_id)
+            )
+    return tuple(cfg.data.image_size), windows, cutoffs
 
 
 def numbers(windows):
@@ -98,11 +102,13 @@ def _check_video(job, checks, bench):
     return result
 
 
-def full_video(job, checks, bench=False, decoder="opencv"):
+def full_video(job, checks, bench=False, decoder="opencv", cutoffs=()):
     root, video, size, quality, wanted, _ = job
     marker = folder(root, video, size, quality) / "unverified"
     # Keep suspect files off the training path until a successful new check.
     try:
+        if decoder == "ordinal":
+            return extract_pyav(job, checks, ordinal=True, cutoffs=cutoffs)
         if decoder == "pyav":
             return extract_pyav(job, checks)
         if decoder == "repair":
@@ -151,11 +157,13 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--reserve-gib", type=int, default=180)
-    parser.add_argument("--decoder", choices=["opencv", "repair", "pyav"], default="opencv")
+    parser.add_argument(
+        "--decoder", choices=["opencv", "repair", "pyav", "ordinal"], default="opencv"
+    )
     args = parser.parse_args()
     if args.decoder != "opencv":
         if args.mode != "build":
-            parser.error("Use --mode build with --decoder repair or pyav")
+            parser.error("Use --mode build with --decoder repair, pyav or ordinal")
         import importlib.util
 
         if importlib.util.find_spec("av") is None:
@@ -171,7 +179,7 @@ def main():
     os.environ.setdefault("VISOR_ROOT", "/data2/gaojia/datasets/EPIC-VISOR/VISOR")
     os.environ.setdefault("OPENCV_FFMPEG_READ_ATTEMPTS", "65536")
     cv2.setNumThreads(1)
-    size, windows = plan(args.experiment)
+    size, windows, cutoffs = plan(args.experiment)
     root = args.root.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     reserve = args.reserve_gib * GIB
@@ -255,15 +263,17 @@ def main():
                 "Auto stopped: no median JPEG speedup over direct MP4 or insufficient estimated free space. See pilot report."
             )
     start = time.monotonic()
-    done = used = missing = 0
+    done = used = missing = late = 0
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         pending = {}
         for video in videos:
             ordered = sorted(windows[video])
             checks = sorted({ordered[0], rng.choice(ordered), ordered[-1]})
-            pending[pool.submit(full_video, job(video, ordered), checks, False, args.decoder)] = (
-                video
-            )
+            pending[
+                pool.submit(
+                    full_video, job(video, ordered), checks, False, args.decoder, cutoffs[video]
+                )
+            ] = video
         for future in as_completed(pending):
             try:
                 result = future.result()
@@ -277,15 +287,20 @@ def main():
             done += result["requested"]
             used += result["bytes"]
             missing += result["missing"]
+            late += len(result.get("late_windows", []))
             rate = done / max(time.monotonic() - start, 0.001)
             print(
-                f"{len(report['videos'])}/{len(videos)} {done}/{total} {rate:.1f} frames/s ETA {(total - done) / rate / 60:.1f} min {used / GIB:.2f} GiB missing={missing} {pending[future].stem} {result['problem'] or ''}",
+                f"{len(report['videos'])}/{len(videos)} {done}/{total} {rate:.1f} frames/s ETA {(total - done) / rate / 60:.1f} min {used / GIB:.2f} GiB missing={missing} late={late} pts_changes={result.get('pts_changes', 0)} {pending[future].stem} {result['problem'] or ''}",
                 flush=True,
             )
             save()
     if missing:
         raise SystemExit(
             f"{missing} frames unavailable. Inspect the report before training. No neighboring frames substituted."
+        )
+    if late:
+        raise SystemExit(
+            f"{late} windows exceed the cutoff. See late_windows in the report before training."
         )
     print(f"Ready. Set E3A_EPIC_FRAMES={root} E3A_JPEG_QUALITY={args.quality} E3A_EPIC_STRICT=1")
 

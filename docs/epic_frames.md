@@ -90,3 +90,27 @@ Other videos run the usual OpenCV build and checks with a PyAV retry on
 failure. This leaves successful OpenCV videos without a full PyAV audit.
 Both options require build mode and skip pilot timing. A failed video remains
 blocked and counts as unavailable until successfully checked.
+
+## Sequential extraction across timestamp discontinuities
+
+For MP4s with gaps in otherwise increasing presentation timestamps, use
+the same E3A environment and cache root after the previous writer exits.
+
+```bash
+python -u tools/prepare_epic_frames.py --mode build --decoder ordinal --workers 4 --reserve-gib 180
+```
+
+This mode counts decoded pictures in presentation order from one. It decodes
+to EOF, checks the stream's declared frame count, and saves only the planned
+indices. It rechecks existing JPEGs against newly decoded RGB. No pictures
+are inserted or dropped to force constant cadence. Independent seeks use
+observed PTS. The per-video pts_changes count compares spacings with the
+first spacing. Positive timing changes alone do not block extraction.
+A corrupt frame, missing or non-increasing timestamp, frame count mismatch,
+or seek failure blocks that video and counts all its requests as unavailable.
+
+The late counter reports windows whose last actual presentation time relative
+to stream start exceeds the observation cutoff. Those pictures remain on disk,
+but the video stays unverified and the tool exits without Ready. See
+late_windows in the build report. The mode preserves existing planned indices,
+without claiming an external annotation or a constant frame interval is exact.

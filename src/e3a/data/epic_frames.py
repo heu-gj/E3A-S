@@ -179,35 +179,33 @@ def _picture(frame, layout):
     return layout.transform(frame.to_ndarray(format="rgb24"))
 
 
-def _seek_check(video, checks, layout, records, step):
+def _seek_check(video, checks, layout, records, pts):
     import av
 
     with av.open(str(video)) as container:
         stream = container.streams.video[0]
         stream.codec_context.thread_count = 2
         for window in checks:
-            pending = set(window)
-            start = min(pending)
-            offset = (start - 1) * step
-            container.seek(stream.start_time + offset, stream=stream, backward=True)
+            pending = sorted(set(window), reverse=True)
+            container.seek(pts[pending[-1]], stream=stream, backward=True)
             for frame in container.decode(stream):
-                if frame.pts is None:
-                    raise ValueError("Missing PTS during seek")
-                if frame.pts < stream.start_time + offset:
+                number = pending[-1]
+                if frame.pts is None or frame.time_base != stream.time_base:
+                    raise ValueError("Invalid PTS during seek")
+                if frame.pts < pts[number]:
                     continue
-                _check_pts(frame, stream, start, step)
-                if start in pending:
-                    if digest(_picture(frame, layout)) != records[str(start)][1]:
-                        raise ValueError(f"Seek RGB mismatch at frame {start}")
-                    pending.remove(start)
+                if frame.pts != pts[number] or frame.is_corrupt:
+                    raise ValueError(f"Seek missed frame {number} at PTS {pts[number]}")
+                if digest(_picture(frame, layout)) != records[str(number)][1]:
+                    raise ValueError(f"Seek RGB mismatch at frame {number}")
+                pending.pop()
                 if not pending:
                     break
-                start += 1
             if pending:
                 raise ValueError(f"Seek stopped before frame {min(pending)}")
 
 
-def extract_pyav(job, checks):
+def extract_pyav(job, checks, *, ordinal=False, cutoffs=()):
     """Verify every picture through the last request, including cached prefixes."""
     import av
 
@@ -231,6 +229,11 @@ def extract_pyav(job, checks):
         old = {}
     records = {}
     written = 0
+    pts = {}
+    jumps = []
+    changes = 0
+    previous = None
+    decoded = 0
     try:
         with av.open(str(video)) as container:
             stream = container.streams.video[0]
@@ -243,9 +246,26 @@ def extract_pyav(job, checks):
                 raise ValueError(f"Ambiguous time grid: fps={fps}, stream={stream.average_rate}")
             step = _frame_step(stream)
             for number, frame in enumerate(container.decode(stream), 1):
-                _check_pts(frame, stream, number, step)
+                decoded = number
+                if ordinal:
+                    if frame.is_corrupt or frame.pts is None or frame.time_base != stream.time_base:
+                        raise ValueError(f"Invalid decoded picture at frame {number}")
+                    if previous is not None:
+                        delta = frame.pts - previous
+                        if delta <= 0:
+                            raise ValueError(f"Non-increasing PTS at frame {number}")
+                        if number == 2:
+                            step = delta
+                        if delta != step:
+                            changes += 1
+                            if len(jumps) < 8:
+                                jumps.append((number, delta))
+                    previous = frame.pts
+                else:
+                    _check_pts(frame, stream, number, step)
                 if number not in wanted:
                     continue
+                pts[number] = frame.pts
                 rgb = _picture(frame, layout)
                 key = str(number)
                 try:
@@ -261,17 +281,24 @@ def extract_pyav(job, checks):
                     written += 1
                     if written % 256 == 0:
                         publish(directory, source, {**old, **records})
-                if number == last:
+                if number == last and not ordinal:
                     break
+            if ordinal and (not stream.frames or decoded != stream.frames):
+                raise ValueError(f"Decoded {decoded} frames, stream declares {stream.frames}")
+            origin, base = stream.start_time, stream.time_base
         if len(records) != len(wanted):
             raise ValueError(f"Decode stopped before frame {min(wanted - set(map(int, records)))}")
-        _seek_check(video, checks, layout, records, step)
+        _seek_check(video, checks, layout, records, pts)
     except av.error.FFmpegError as exc:
         raise ValueError(f"PyAV decode failed: {exc}") from exc
     if folder(root, video, size, quality) != directory:
         raise ValueError(f"Source changed during extraction: {video}")
     publish(directory, source, records)
-    marker.unlink()
+    late = [uid for n, end, uid in cutoffs if float((pts[n] - origin) * base) > end + 1e-9]
+    if late:
+        marker.write_text(f"{len(late)} windows exceed observation cutoff")
+    else:
+        marker.unlink()
     return {
         "video": str(video),
         "requested": len(wanted),
@@ -280,5 +307,9 @@ def extract_pyav(job, checks):
         "missing": 0,
         "problem": None,
         "bytes": sum(r[2] for r in records.values()),
-        "decoder": "pyav",
+        "decoder": "ordinal" if ordinal else "pyav",
+        "decoded": decoded,
+        "pts_changes": changes,
+        "first_changes": jumps,
+        "late_windows": late,
     }

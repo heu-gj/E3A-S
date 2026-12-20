@@ -64,3 +64,31 @@ def test_epic_pyav_repair(tmp_path):
         extract_pyav((*job[:4], [801], 0), [])
     with pytest.raises(ValueError, match="Unverified"):
         read_window(*job[:4], [0])
+
+
+def test_ordinal_keeps_pictures_across_pts_gap(tmp_path):
+    av = pytest.importorskip("av")
+    video = tmp_path / "P02_09.MP4"
+    with av.open(str(video), "w") as container:
+        stream = container.add_stream("libx264", rate=30)
+        stream.codec_context.width, stream.codec_context.height = 64, 48
+        stream.codec_context.pix_fmt = "yuv420p"
+        for i in range(100):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((48, 64, 3), (i % 8) * 30, np.uint8), format="rgb24"
+            )
+            frame.pts = i + (2 if i >= 60 else 0)
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+    job = (tmp_path, video, (48, 64), 95, [60, 61, 62], 0)
+    checks = [(60, 61), (62,)]
+    result = extract_pyav(job, checks, ordinal=True, cutoffs=[(62, 2.05, "late")])
+    assert result["pts_changes"] == 1 and result["first_changes"][0][0] == 61
+    assert result["decoded"] == 100 and result["late_windows"] == ["late"]
+    with pytest.raises(ValueError, match="Unverified"):
+        read_window(*job[:4], [61])
+    result = extract_pyav(job, checks, ordinal=True, cutoffs=[(62, 2.1, "safe")])
+    assert result["missing"] == 0 and result["reused"] == 3
+    images, _ = read_window(*job[:4], [59, 60, 61])
+    for i, img in enumerate(images, 59):
+        assert abs(img.mean() - (i % 8) * 30) < 6
