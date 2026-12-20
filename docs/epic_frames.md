@@ -75,7 +75,10 @@ python -u tools/prepare_epic_frames.py --mode build --decoder pyav --workers 4 -
 
 This rechecks every planned video. PyAV decodes the first video stream in
 presentation order through the last requested frame. Each original PTS must
-land exactly on the frame grid relative to the stream start. Variable rate,
+land exactly on the frame grid relative to the stream start. The candidate
+interval is the average period rounded once to a whole stream tick (for
+example 1001 ticks at 1/60000). Sequential decoding and seeks share this
+interval. No decoded PTS is rounded. Window indices remain unchanged. Variable rate,
 missing timestamps and gaps fail closed. The planned FPS still comes from
 OpenCV metadata and must agree with the stream rate. Independent PyAV seeks
 check the first, random and last windows. Existing JPEGs are reused only

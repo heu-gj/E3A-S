@@ -155,12 +155,22 @@ def save_frame(directory, video, number, layout, rgb, quality, records, written,
     load_one(directory, number, records, layout)
 
 
-def _check_pts(frame, stream, number):
+def _frame_step(stream):
+    # The average includes the duration of the last sample, which can be
+    # truncated. It need not be the reciprocal of the presentation interval.
+    # Propose a whole-tick CFR grid, then require EVERY decoded PTS to match.
+    step = round(1 / (stream.time_base * stream.average_rate))
+    if step < 1:
+        raise ValueError("Invalid EPIC timestamp interval")
+    return step
+
+
+def _check_pts(frame, stream, number, step):
     if frame.is_corrupt or frame.pts is None or frame.time_base != stream.time_base:
         raise ValueError(f"Invalid decoded picture at frame {number}")
-    ticks = (frame.pts - stream.start_time) * stream.time_base * stream.average_rate
-    if ticks != number - 1:
-        raise ValueError(f"Frame {number}: pts={frame.pts}, elapsed={ticks}, expected={number - 1}")
+    expected = stream.start_time + (number - 1) * step
+    if frame.pts != expected:
+        raise ValueError(f"Frame {number}: pts={frame.pts}, expected_pts={expected}, step={step}")
 
 
 def _picture(frame, layout):
@@ -169,7 +179,7 @@ def _picture(frame, layout):
     return layout.transform(frame.to_ndarray(format="rgb24"))
 
 
-def _seek_check(video, checks, layout, records):
+def _seek_check(video, checks, layout, records, step):
     import av
 
     with av.open(str(video)) as container:
@@ -178,14 +188,14 @@ def _seek_check(video, checks, layout, records):
         for window in checks:
             pending = set(window)
             start = min(pending)
-            offset = (start - 1) / (stream.time_base * stream.average_rate)
-            container.seek(stream.start_time + int(offset), stream=stream, backward=True)
+            offset = (start - 1) * step
+            container.seek(stream.start_time + offset, stream=stream, backward=True)
             for frame in container.decode(stream):
                 if frame.pts is None:
                     raise ValueError("Missing PTS during seek")
                 if frame.pts < stream.start_time + offset:
                     continue
-                _check_pts(frame, stream, start)
+                _check_pts(frame, stream, start, step)
                 if start in pending:
                     if digest(_picture(frame, layout)) != records[str(start)][1]:
                         raise ValueError(f"Seek RGB mismatch at frame {start}")
@@ -231,8 +241,9 @@ def extract_pyav(job, checks):
                 or abs(float(stream.average_rate) - fps) > 1e-6
             ):
                 raise ValueError(f"Ambiguous time grid: fps={fps}, stream={stream.average_rate}")
+            step = _frame_step(stream)
             for number, frame in enumerate(container.decode(stream), 1):
-                _check_pts(frame, stream, number)
+                _check_pts(frame, stream, number, step)
                 if number not in wanted:
                     continue
                 rgb = _picture(frame, layout)
@@ -254,7 +265,7 @@ def extract_pyav(job, checks):
                     break
         if len(records) != len(wanted):
             raise ValueError(f"Decode stopped before frame {min(wanted - set(map(int, records)))}")
-        _seek_check(video, checks, layout, records)
+        _seek_check(video, checks, layout, records, step)
     except av.error.FFmpegError as exc:
         raise ValueError(f"PyAV decode failed: {exc}") from exc
     if folder(root, video, size, quality) != directory:

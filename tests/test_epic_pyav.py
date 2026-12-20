@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from e3a.data.epic_frames import _check_pts, extract_pyav, folder, read_window
+from e3a.data.epic_frames import _check_pts, _frame_step, extract_pyav, folder, read_window
 
 
 def test_exact_epic_ticks():
@@ -12,11 +12,26 @@ def test_exact_epic_ticks():
         start_time=0, time_base=Fraction(1, 60000), average_rate=Fraction(60000, 1001)
     )
     frame = SimpleNamespace(is_corrupt=False, time_base=stream.time_base, pts=157157)
-    _check_pts(frame, stream, 158)
+    _check_pts(frame, stream, 158, _frame_step(stream))
     for invalid in (None, 157158, 158158, 156156):
         frame.pts = invalid
         with pytest.raises(ValueError):
-            _check_pts(frame, stream, 158)
+            _check_pts(frame, stream, 158, _frame_step(stream))
+
+
+def test_average_rate_does_not_shift_epic_pts():
+    ratio = Fraction(241137886847, 241140660000)
+    stream = SimpleNamespace(
+        start_time=0, time_base=Fraction(1, 60000), average_rate=Fraction(60000, 1001) * ratio
+    )
+    step = _frame_step(stream)
+    assert step == 1001
+    for n in (2, 158, 792, 50000):
+        frame = SimpleNamespace(is_corrupt=False, time_base=stream.time_base, pts=(n - 1) * 1001)
+        _check_pts(frame, stream, n, step)
+        frame.pts += 1
+        with pytest.raises(ValueError, match="expected_pts"):
+            _check_pts(frame, stream, n, step)
 
 
 def test_epic_pyav_repair(tmp_path):
