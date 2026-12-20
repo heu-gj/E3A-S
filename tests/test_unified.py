@@ -1241,7 +1241,7 @@ def test_offline_epic_exact(unified_clip, tmp_path, monkeypatch):
 
 
 def test_epic_timestamp_drift_rejected():
-    from e3a.data.video import check_epic_position
+    from e3a.data.video import EpicOrigin, check_epic_position
 
     class Skipped:
         def getBackendName(self):
@@ -1251,7 +1251,7 @@ def test_epic_timestamp_drift_rejected():
             return 42
 
     with pytest.raises(OSError, match="alignment mismatch"):
-        check_epic_position(Skipped(), 41)
+        check_epic_position(Skipped(), 41, EpicOrigin(0, 0, 30))
 
 
 def test_offline_early_eof_preserves_numbers(unified_clip, tmp_path):
@@ -1268,8 +1268,10 @@ def test_offline_early_eof_preserves_numbers(unified_clip, tmp_path):
         read_window(root, video, ds.image_size, 95, [24])
 
 
-@pytest.mark.parametrize("origin", [0.0, 1.0, -2.0, 17.0])
-def test_epic_origin_keeps_frame_identity(origin):
+@pytest.mark.parametrize(
+    "origin,start", [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (-2.0, 0.0), (17.0, 3.0)]
+)
+def test_epic_origin_keeps_frame_identity(origin, start):
     from e3a.data.video import check_epic_position, epic_origin
 
     class Capture:
@@ -1280,7 +1282,7 @@ def test_epic_origin_keeps_frame_identity(origin):
             self.data = {
                 cv2.CAP_PROP_PTS: origin,
                 cv2.CAP_PROP_POS_FRAMES: 1,
-                cv2.CAP_PROP_POS_MSEC: 0,
+                cv2.CAP_PROP_POS_MSEC: start * 1000 / 30,
                 cv2.CAP_PROP_FPS: 30,
             }
 
@@ -1289,15 +1291,59 @@ def test_epic_origin_keeps_frame_identity(origin):
 
     capture = Capture()
     base = epic_origin(capture)
-    assert base == origin
-    capture.data.update({cv2.CAP_PROP_POS_FRAMES: 101, cv2.CAP_PROP_PTS: origin + 100})
-    check_epic_position(capture, 100, base)
-    for wrong in (99, 101):
-        capture.data[cv2.CAP_PROP_PTS] = origin + wrong
-        with pytest.raises(OSError, match="alignment mismatch"):
-            check_epic_position(capture, 100, base)
+    assert base.pts == origin
     capture.data.update(
-        {cv2.CAP_PROP_POS_FRAMES: 1, cv2.CAP_PROP_PTS: origin, cv2.CAP_PROP_POS_MSEC: 34}
+        {
+            cv2.CAP_PROP_POS_FRAMES: 101,
+            cv2.CAP_PROP_PTS: origin + 100,
+            cv2.CAP_PROP_POS_MSEC: (start + 100) * 1000 / 30,
+        }
     )
-    with pytest.raises(OSError, match="stream start"):
-        epic_origin(capture)
+    check_epic_position(capture, 100, base)
+    for key, unit in [
+        (cv2.CAP_PROP_PTS, 1),
+        (cv2.CAP_PROP_POS_FRAMES, 1),
+        (cv2.CAP_PROP_POS_MSEC, 1000 / 30),
+    ]:
+        correct = capture.data[key]
+        for delta in (-unit, unit):
+            capture.data[key] = correct + delta
+            with pytest.raises(OSError, match="alignment mismatch"):
+                check_epic_position(capture, 100, base)
+        capture.data[key] = correct
+
+
+def test_offline_epic_nonzero_clocks(unified_clip, tmp_path, monkeypatch):
+    from e3a.data.epic_frames import digest, extract, folder, lookup
+    from e3a.data.video import read_frames_with_layout
+
+    video = build_dataset(unified_clip, "train").windows[0].frames[0].path
+    size = (64, 64)
+    ids = [0, 2, 7, 11, 18]
+    expected, _ = read_frames_with_layout(video, ids, size)
+    real = cv2.VideoCapture
+
+    class DelayedClock:
+        def __init__(self, *args):
+            self.cap = real(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.cap, name)
+
+        def get(self, key):
+            if key in (cv2.CAP_PROP_PTS, cv2.CAP_PROP_POS_MSEC):
+                index = self.cap.get(cv2.CAP_PROP_POS_FRAMES) - 1
+                return (index + 1) * (
+                    1 if key == cv2.CAP_PROP_PTS else 1000 / self.cap.get(cv2.CAP_PROP_FPS)
+                )
+            return self.cap.get(key)
+
+    monkeypatch.setattr(cv2, "VideoCapture", DelayedClock)
+    result = extract((tmp_path, video, size, 95, [i + 1 for i in ids], 0))
+    assert result["missing"] == 0
+    _, records = lookup(folder(tmp_path, video, size, 95))
+    assert all(
+        records[str(i + 1)][1] == digest(frame) for i, frame in zip(ids, expected, strict=True)
+    )
+    sought, _ = read_frames_with_layout(video, ids[1:], size, check_epic=True)
+    np.testing.assert_array_equal(sought, expected[1:])

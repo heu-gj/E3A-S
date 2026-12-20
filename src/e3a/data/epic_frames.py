@@ -98,7 +98,7 @@ def extract(job):
                 if not cap.grab():
                     problem = f"decode stopped at frame {number}"
                     break
-                if number != 1 and number not in missing:
+                if number > 8 and number not in missing:
                     continue
                 try:
                     if number == 1:

@@ -87,15 +87,24 @@ def read_frames(
     return read_frames_with_layout(path, indices, image_size, depth=depth)[0]
 
 
+@dataclass(frozen=True)
+class EpicOrigin:
+    pts: float
+    milliseconds: float
+    fps: float
+
+
 def epic_origin(capture):
-    """Call just after grabbing the first frame from a freshly opened stream."""
-    pts = capture.get(cv2.CAP_PROP_PTS)
-    # Avoid treating a missing initial frame as an arbitrary container offset.
-    start = capture.get(cv2.CAP_PROP_POS_MSEC) * capture.get(cv2.CAP_PROP_FPS) / 1000
-    if not abs(start) < 0.5:
-        raise OSError(f"EPIC first frame is not at stream start: relative frame={start}, pts={pts}")
-    check_epic_position(capture, 0, pts)
-    return pts
+    """Anchor both clocks at the first decoded picture before any seek."""
+    origin = EpicOrigin(
+        capture.get(cv2.CAP_PROP_PTS),
+        capture.get(cv2.CAP_PROP_POS_MSEC),
+        capture.get(cv2.CAP_PROP_FPS),
+    )
+    if not math.isfinite(origin.fps) or origin.fps <= 0:
+        raise OSError(f"Invalid EPIC FPS: {origin.fps}")
+    check_epic_position(capture, 0, origin)
+    return origin
 
 
 @lru_cache(maxsize=512)
@@ -111,15 +120,22 @@ def _epic_origin_for_file(path, size, mtime_ns):
         probe.release()
 
 
-def check_epic_position(capture, index, origin=0.0):
-    # CAP_PROP_PTS is expressed in frame periods on the FFmpeg backend.
+def check_epic_position(capture, index, origin: EpicOrigin):
+    # PTS and POS_MSEC can have different, nonzero origins. Both must advance
+    # by the requested number of frames relative to a fresh sequential read.
     pts = capture.get(cv2.CAP_PROP_PTS)
+    milliseconds = capture.get(cv2.CAP_PROP_POS_MSEC)
+    elapsed = (milliseconds - origin.milliseconds) * origin.fps / 1000
     position = capture.get(cv2.CAP_PROP_POS_FRAMES)
     if capture.getBackendName() != "FFMPEG" or not (
-        abs(pts - origin - index) < 0.5 and abs(position - 1 - index) < 0.5
+        abs(pts - origin.pts - index) < 0.5
+        and abs(elapsed - index) < 0.5
+        and abs(position - 1 - index) < 0.5
     ):
         raise OSError(
-            f"EPIC alignment mismatch at frame {index + 1}: pts={pts}, origin={origin}, expected_pts={origin + index}, position={position}"
+            f"EPIC alignment mismatch at frame {index + 1}: pts={pts}, "
+            f"origin={origin}, expected_pts={origin.pts + index}, "
+            f"elapsed_frames={elapsed}, position={position}"
         )
 
 

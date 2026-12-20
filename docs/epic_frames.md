@@ -26,7 +26,9 @@ Frames are numbered from one using the existing observation windows. Each
 requested frame must match the OpenCV FFmpeg position and PTS in frame
 periods. PTS is measured relative to the first decoded frame of each file, including
 for checked random seeks. A fixed timestamp origin does not change frame IDs.
-The first frame must also be at the stream start. Timestamp jumps, invalid
+Both PTS and POS_MSEC may start above zero. Each uses its own origin.
+Sequential extraction checks the initial eight frames up to the last requested
+frame and all requested frames. Timestamp jumps, invalid
 positions and variable-rate streams can still be rejected. For each complete
 video, first, seeded random and last windows are cross-checked by comparing
 pre-JPEG RGB hashes from sequential decoding to independent MP4 seeks.
