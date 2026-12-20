@@ -27,6 +27,10 @@ requested frame must match the OpenCV FFmpeg position and PTS in frame
 periods. PTS is measured relative to the first decoded frame of each file, including
 for checked random seeks. A fixed timestamp origin does not change frame IDs.
 Both PTS and POS_MSEC may start above zero. Each uses its own origin.
+When both clocks repeat their initial timestamp at one frame period,
+a fresh sequential probe requires pictures 2 through 8 to follow the nominal
+grid. Only then can picture 1 share picture 2's timestamp. Frame indices
+still advance independently. The probe never drops or renumbers a picture.
 Sequential extraction checks the initial eight frames up to the last requested
 frame and all requested frames. Timestamp jumps, invalid
 positions and variable-rate streams can still be rejected. For each complete
@@ -39,6 +43,11 @@ schedules reuse exact matches. JPEG files and index updates are atomic.
 Rerun to repair invalid entries and resume from published entries.
 
 Check the JSON report in the root and wait for Ready before strict training.
+A failed pilot video is recorded in pilot_excluded. Up to twelve replacement
+videos are tried. All videos are checked again in the full run. A failed video
+is marked unverified, so its offline cache cannot be read for training until
+a successful full check. Other videos can finish. The final command fails
+if any video remains unverified. Disk write and space errors are fatal.
 Missing or shifted frames are never filled with adjacent frames. A broken
 stream can leave the remaining suffix unavailable. The tool reports those
 frame numbers and exits unsuccessfully. Repair the source and rerun.

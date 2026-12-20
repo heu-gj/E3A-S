@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from ..artifacts import atomic_output
-from .video import Letterbox, check_epic_position, epic_origin
+from .video import Letterbox, check_epic_position, epic_file_origin
 
 
 def folder(root, video, size, quality):
@@ -54,8 +54,10 @@ def load_one(directory, number, records, layout):
     return layout.pad(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
 
-def read_window(root, video, size, quality, indices):
+def read_window(root, video, size, quality, indices, *, validating=False):
     directory = folder(root, video, size, quality)
+    if not validating and (directory / "unverified").exists():
+        raise ValueError(f"Unverified offline video: {video}")
     source, records = lookup(directory)
     layout = Letterbox(source, tuple(size))
     return np.stack([load_one(directory, i + 1, records, layout) for i in indices]), np.asarray(
@@ -94,6 +96,7 @@ def extract(job):
         written = 0
         problem = None
         if missing:
+            origin = epic_file_origin(video)
             for number in range(1, max(missing) + 1):
                 if not cap.grab():
                     problem = f"decode stopped at frame {number}"
@@ -101,10 +104,7 @@ def extract(job):
                 if number > 8 and number not in missing:
                     continue
                 try:
-                    if number == 1:
-                        origin = epic_origin(cap)
-                    else:
-                        check_epic_position(cap, number - 1, origin)
+                    check_epic_position(cap, number - 1, origin)
                 except OSError as err:
                     problem = str(err)
                     break

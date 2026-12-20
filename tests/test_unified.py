@@ -1313,13 +1313,14 @@ def test_epic_origin_keeps_frame_identity(origin, start):
         capture.data[key] = correct
 
 
-def test_offline_epic_nonzero_clocks(unified_clip, tmp_path, monkeypatch):
+@pytest.mark.parametrize("repeated", [False, True])
+def test_offline_epic_nonzero_clocks(unified_clip, tmp_path, monkeypatch, repeated):
     from e3a.data.epic_frames import digest, extract, folder, lookup
     from e3a.data.video import read_frames_with_layout
 
     video = build_dataset(unified_clip, "train").windows[0].frames[0].path
     size = (64, 64)
-    ids = [0, 2, 7, 11, 18]
+    ids = [0, 1, 2, 7, 11, 18]
     expected, _ = read_frames_with_layout(video, ids, size)
     real = cv2.VideoCapture
 
@@ -1333,7 +1334,7 @@ def test_offline_epic_nonzero_clocks(unified_clip, tmp_path, monkeypatch):
         def get(self, key):
             if key in (cv2.CAP_PROP_PTS, cv2.CAP_PROP_POS_MSEC):
                 index = self.cap.get(cv2.CAP_PROP_POS_FRAMES) - 1
-                return (index + 1) * (
+                return (max(1, index) if repeated else index + 1) * (
                     1 if key == cv2.CAP_PROP_PTS else 1000 / self.cap.get(cv2.CAP_PROP_FPS)
                 )
             return self.cap.get(key)
@@ -1347,3 +1348,40 @@ def test_offline_epic_nonzero_clocks(unified_clip, tmp_path, monkeypatch):
     )
     sought, _ = read_frames_with_layout(video, ids[1:], size, check_epic=True)
     np.testing.assert_array_equal(sought, expected[1:])
+
+
+def test_epic_startup_must_recover_and_recheck(unified_clip, tmp_path, monkeypatch):
+    import runpy
+
+    from e3a.data.epic_frames import read_window
+    from e3a.data.video import _epic_origin_for_file
+
+    video = build_dataset(unified_clip, "train").windows[0].frames[0].path
+    full = runpy.run_path(str(ROOT / "tools/prepare_epic_frames.py"))["full_video"]
+    job = (tmp_path, video, (64, 64), 95, [3, 5, 9], 0)
+    checks = [(3, 5, 9)]
+    assert not full(job, checks)["missing"]
+    real = cv2.VideoCapture
+
+    class BadClock:
+        def __init__(self, *args):
+            self.cap = real(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.cap, name)
+
+        def get(self, key):
+            if key in (cv2.CAP_PROP_PTS, cv2.CAP_PROP_POS_MSEC):
+                index = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
+                return (1 if index < 3 else index) * (1 if key == cv2.CAP_PROP_PTS else 250)
+            return self.cap.get(key)
+
+    _epic_origin_for_file.cache_clear()
+    with monkeypatch.context() as ctx:
+        ctx.setattr(cv2, "VideoCapture", BadClock)
+        failed = full(job, checks)
+    assert failed["missing"] == 3 and "frame 3" in failed["problem"]
+    with pytest.raises(ValueError, match="Unverified"):
+        read_window(tmp_path, video, (64, 64), 95, [2, 4, 8])
+    assert not full(job, checks)["missing"]
+    assert read_window(tmp_path, video, (64, 64), 95, [2, 4, 8])[0].shape[0] == 3

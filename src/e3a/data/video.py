@@ -92,6 +92,7 @@ class EpicOrigin:
     pts: float
     milliseconds: float
     fps: float
+    repeated_start: bool = False
 
 
 def epic_origin(capture):
@@ -115,9 +116,32 @@ def _epic_origin_for_file(path, size, mtime_ns):
     try:
         if not probe.grab():
             raise OSError(f"Cannot probe EPIC first frame: {path}")
-        return epic_origin(probe)
+        base = epic_origin(probe)
+        if not probe.grab():
+            return base
+        second_pts = probe.get(cv2.CAP_PROP_PTS)
+        second_ms = probe.get(cv2.CAP_PROP_POS_MSEC)
+        if second_pts != base.pts or abs(second_ms - base.milliseconds) > 1e-5:
+            return base
+        # An initial pair can be reported at t=1,1,2,3,... . Never drop a
+        # picture or shift labels. Accept this only when the following seven
+        # pictures agree with the nominal frame grid independently of frame 1.
+        if abs(second_ms * base.fps / 1000 - 1) >= 0.5:
+            raise OSError(f"Ambiguous duplicate startup timestamps: {path}, {base}")
+        corrected = EpicOrigin(second_pts - 1, second_ms - 1000 / base.fps, base.fps, True)
+        for index in range(1, 8):
+            if index > 1 and not probe.grab():
+                raise OSError(f"Short duplicate timestamp probe: {path}")
+            check_epic_position(probe, index, corrected)
+        return corrected
     finally:
         probe.release()
+
+
+def epic_file_origin(path):
+    path = Path(path).resolve()
+    stamp = path.stat()
+    return _epic_origin_for_file(path, stamp.st_size, stamp.st_mtime_ns)
 
 
 def check_epic_position(capture, index, origin: EpicOrigin):
@@ -127,14 +151,15 @@ def check_epic_position(capture, index, origin: EpicOrigin):
     milliseconds = capture.get(cv2.CAP_PROP_POS_MSEC)
     elapsed = (milliseconds - origin.milliseconds) * origin.fps / 1000
     position = capture.get(cv2.CAP_PROP_POS_FRAMES)
+    tick = 1 if origin.repeated_start and index == 0 else index
     if capture.getBackendName() != "FFMPEG" or not (
-        abs(pts - origin.pts - index) < 0.5
-        and abs(elapsed - index) < 0.5
+        abs(pts - origin.pts - tick) < 0.5
+        and abs(elapsed - tick) < 0.5
         and abs(position - 1 - index) < 0.5
     ):
         raise OSError(
             f"EPIC alignment mismatch at frame {index + 1}: pts={pts}, "
-            f"origin={origin}, expected_pts={origin.pts + index}, "
+            f"origin={origin}, expected_pts={origin.pts + tick}, "
             f"elapsed_frames={elapsed}, position={position}"
         )
 
@@ -149,9 +174,7 @@ def read_frames_with_layout(
     check_epic: bool = False,
 ) -> tuple[np.ndarray, Letterbox]:
     if check_epic:
-        path = Path(path).resolve()
-        stamp = path.stat()
-        origin = _epic_origin_for_file(path, stamp.st_size, stamp.st_mtime_ns)
+        origin = epic_file_origin(path)
     capture = cv2.VideoCapture(str(path))
     frames = []
     layout = None

@@ -19,7 +19,7 @@ from e3a.artifacts import atomic_output
 from e3a.config import load_config
 from e3a.data.epic_frames import digest, extract, folder, lookup, read_window
 from e3a.data.loader import build_dataset
-from e3a.data.video import read_frames_with_layout
+from e3a.data.video import epic_file_origin, read_frames_with_layout
 from e3a.experiments import data_sources
 
 GIB = 1024**3
@@ -61,7 +61,7 @@ def compare(job, windows, bench=False):
         ):
             raise ValueError(f"Sequential/seek mismatch {video} {window}")
         start = time.perf_counter()
-        jpg, _ = read_window(root, video, size, quality, indices)
+        jpg, _ = read_window(root, video, size, quality, indices, validating=True)
         elapsed = time.perf_counter() - start
         if bench:
             # Same uncompressed NPZ layout as cached_arrays, local to this filesystem.
@@ -83,10 +83,11 @@ def compare(job, windows, bench=False):
     return timings
 
 
-def full_video(job, checks):
+def _check_video(job, checks, bench):
     result = extract(job)
+    result["repeated_start"] = epic_file_origin(job[1]).repeated_start
     if not result["missing"]:
-        compare(job, checks)
+        result["timings"] = compare(job, checks, bench)
     else:
         # A bad GOP can prevent sequential decoding of the rest of the video.
         # Keep the usable prefix. Never shift the numbering to fill the gap.
@@ -95,6 +96,34 @@ def full_video(job, checks):
         result["missing_numbers"] = [i for i in wanted if str(i) not in records]
         compare(job, [w for w in checks if all(str(i) in records for i in w)])
     return result
+
+
+def full_video(job, checks, bench=False):
+    root, video, size, quality, wanted, _ = job
+    marker = folder(root, video, size, quality) / "unverified"
+    # Keep suspect files off the training path until a successful new check.
+    try:
+        result = _check_video(job, checks, bench)
+        if result["missing"]:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(result["problem"] or "incomplete")
+        elif not bench:
+            marker.unlink(missing_ok=True)
+        return result
+    except (OSError, ValueError, cv2.error) as error:
+        if isinstance(error, OSError) and (error.errno is not None or "disk space" in str(error)):
+            raise
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(error))
+        return {
+            "video": str(video),
+            "requested": len(wanted),
+            "missing": len(wanted),
+            "written": 0,
+            "reused": 0,
+            "bytes": 0,
+            "problem": str(error),
+        }
 
 
 def main():
@@ -160,15 +189,35 @@ def main():
     if args.mode in ("pilot", "auto"):
         samples = []
         count = used = 0
-        for video in rng.sample(videos, min(6, len(videos))):
+        report["pilot_excluded"] = []
+        chosen = rng.sample(videos, min(6, len(videos)))
+        alternatives = [v for v in videos if v not in chosen]
+        rng.shuffle(alternatives)
+        ok = 0
+        for video in chosen + alternatives[:12]:
+            if ok == 6:
+                break
             subset = sorted(windows[video])[:4]
             pilot = job(video, subset)
-            result = extract(pilot)
+            result = full_video(pilot, subset, True)
             if result["missing"]:
-                raise RuntimeError(result)
-            samples.extend(compare(pilot, subset, True))
+                report["pilot_excluded"].append(result)
+                save()
+                print(f"Pilot excluded {video.stem}: {result['problem']}", flush=True)
+                continue
+            if result["repeated_start"]:
+                print(
+                    f"{video.stem}: repeated startup timestamp verified against frame grid and RGB seek hashes",
+                    flush=True,
+                )
+            samples.extend(result["timings"])
+            ok += 1
             count += result["requested"]
             used += result["bytes"]
+        if not samples:
+            raise SystemExit(
+                "No verified pilot windows. Inspect pilot_excluded in the JSON report."
+            )
         mp4, jpeg, npz, mae = map(median, zip(*samples, strict=True))
         estimated = used / count * total
         report["pilot"] = {
