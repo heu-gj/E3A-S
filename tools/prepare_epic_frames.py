@@ -50,6 +50,21 @@ def numbers(windows):
     return sorted({n for window in windows for n in window})
 
 
+def needs_retry(directory, wanted):
+    """Check current-plan coverage without reopening a previously verified MP4."""
+    if (directory / "unverified").exists():
+        return True
+    try:
+        _, records = lookup(directory)
+        for n in wanted:
+            expected = records[str(n)][2]
+            if expected <= 0 or (directory / f"frame_{n:010d}.jpg").stat().st_size != expected:
+                return True
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return True
+    return False
+
+
 def compare(job, windows, bench=False):
     root, video, size, quality, _, _ = job
     directory = folder(root, video, size, quality)
@@ -160,7 +175,14 @@ def main():
     parser.add_argument(
         "--decoder", choices=["opencv", "repair", "pyav", "ordinal"], default="opencv"
     )
+    parser.add_argument(
+        "--retry-incomplete",
+        action="store_true",
+        help="Only rebuild marked videos and incomplete frame stores. Write a separate retry report.",
+    )
     args = parser.parse_args()
+    if args.retry_incomplete and (args.mode != "build" or args.decoder != "ordinal"):
+        parser.error("--retry-incomplete requires --mode build --decoder ordinal")
     if args.decoder != "opencv":
         if args.mode != "build":
             parser.error("Use --mode build with --decoder repair, pyav or ordinal")
@@ -194,6 +216,17 @@ def main():
     if args.mode == "plan":
         return
 
+    report_kind = args.mode
+    if args.retry_incomplete:
+        report_kind = "retry"
+        videos = [
+            video
+            for video in videos
+            if needs_retry(folder(root, video, size, args.quality), numbers(windows[video]))
+        ]
+        total = sum(len(numbers(windows[v])) for v in videos)
+        print(f"Retry {len(videos)}/{len(windows)} videos, {total} requested frames", flush=True)
+
     def job(video, subset):
         return root, video, size, args.quality, numbers(subset), reserve
 
@@ -207,8 +240,13 @@ def main():
     }
 
     def save():
-        with atomic_output(root / f"{args.experiment}_{args.quality}_{args.mode}.json") as tmp:
+        with atomic_output(root / f"{args.experiment}_{args.quality}_{report_kind}.json") as tmp:
             tmp.write_text(json.dumps(report, indent=2))
+
+    if not videos:
+        save()
+        print("No marked or incomplete stores. Existing videos were not revalidated.")
+        return
 
     rng = random.Random(31)
     if args.mode in ("pilot", "auto"):
@@ -302,6 +340,9 @@ def main():
         raise SystemExit(
             f"{late} windows exceed the cutoff. See late_windows in the report before training."
         )
+    if args.retry_incomplete:
+        print("Retry complete. Skipped videos retained previous verification.")
+        return
     print(f"Ready. Set E3A_EPIC_FRAMES={root} E3A_JPEG_QUALITY={args.quality} E3A_EPIC_STRICT=1")
 
 

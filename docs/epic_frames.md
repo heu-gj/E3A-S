@@ -114,3 +114,11 @@ to stream start exceeds the observation cutoff. Those pictures remain on disk,
 but the video stays unverified and the tool exits without Ready. See
 late_windows in the build report. The mode preserves existing planned indices,
 without claiming an external annotation or a constant frame interval is exact.
+
+Append `--retry-incomplete` to the ordinal build command to select only
+videos marked unverified or with missing/invalid index entries, missing
+JPEGs or size mismatches for this plan. The check skips RGB and checksum
+verification on other videos. It writes a separate *_retry.json report
+and preserves the original *_build.json. Counts in the retry report refer
+only to that subset. Skipped videos retain their previous checks, including
+any limitations of the original decoder's cutoff handling.
