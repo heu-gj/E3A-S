@@ -181,6 +181,8 @@ def main():
         help="Only rebuild marked videos and incomplete frame stores. Write a separate retry report.",
     )
     args = parser.parse_args()
+    if os.getenv("E3A_EPIC_RETRY_REPORT") and args.mode != "plan":
+        parser.error("Unset E3A_EPIC_RETRY_REPORT before building the full frame plan")
     if args.retry_incomplete and (args.mode != "build" or args.decoder != "ordinal"):
         parser.error("--retry-incomplete requires --mode build --decoder ordinal")
     if args.decoder != "opencv":

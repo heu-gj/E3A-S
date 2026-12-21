@@ -54,9 +54,70 @@ def load_one(directory, number, records, layout):
     return layout.pad(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
 
-def read_window(root, video, size, quality, indices, *, validating=False):
+def filter_retry_windows(windows, root, size, quality, report_path):
+    """Opt-in for the same V3.1 plan used in the completed ordinal retry."""
+    report_path = Path(report_path)
+    report = json.loads(report_path.read_text())
+    if (
+        report["decoder"] != "ordinal"
+        or report["experiment"] != "epic_v31"
+        or tuple(report["size"]) != tuple(size)
+        or report["quality"] != quality
+        or report.get("failed_video")
+        or sum(v["requested"] for v in report["videos"]) != report["unique_frames"]
+    ):
+        raise ValueError("Incomplete or incompatible ordinal retry report")
+    rows = {Path(v["video"]): v for v in report["videos"]}
+    if len(rows) != len(report["videos"]):
+        raise ValueError("Duplicate videos in retry report")
+    kept, permits, states = [], {}, {}
+    counts = {"excluded_decode": 0, "excluded_late": 0}
+    for window in windows:
+        video = window.frames[0].path
+        if video not in states:
+            directory = folder(root, video, size, quality)
+            marker = directory / "unverified"
+            row = rows.get(video)
+            if marker.exists():
+                if not row or marker.stat().st_mtime_ns > report_path.stat().st_mtime_ns:
+                    raise ValueError(f"Missing or outdated retry result for {video}")
+                message = marker.read_text()
+                if row["missing"] and row["problem"] == message:
+                    states[video] = None
+                else:
+                    late = set(row.get("late_windows", []))
+                    if (
+                        row["missing"]
+                        or row["problem"]
+                        or row.get("decoder") != "ordinal"
+                        or not late
+                        or message != f"{len(late)} windows exceed observation cutoff"
+                        or len(lookup(directory)[1]) != row["requested"]
+                    ):
+                        raise ValueError(f"Unverified retry result for {video}")
+                    permits[video] = (marker.stat().st_mtime_ns, message)
+                    states[video] = late
+            else:
+                if row and (row["missing"] or row.get("late_windows") or row["problem"]):
+                    raise ValueError(f"Retry report no longer matches cache for {video}")
+                states[video] = set()
+        late = states[video]
+        if late is None:
+            counts["excluded_decode"] += 1
+        elif window.narration_id in late:
+            counts["excluded_late"] += 1
+        else:
+            kept.append(window)
+    return kept, permits, counts
+
+
+def read_window(root, video, size, quality, indices, *, validating=False, permit=None):
     directory = folder(root, video, size, quality)
-    if not validating and (directory / "unverified").exists():
+    marker = directory / "unverified"
+    if permit is not None:
+        if not marker.exists() or permit != (marker.stat().st_mtime_ns, marker.read_text()):
+            raise ValueError(f"Changed retry marker for {video}")
+    elif not validating and marker.exists():
         raise ValueError(f"Unverified offline video: {video}")
     source, records = lookup(directory)
     layout = Letterbox(source, tuple(size))

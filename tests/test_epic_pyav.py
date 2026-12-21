@@ -1,10 +1,18 @@
+import json
 from fractions import Fraction
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from e3a.data.epic_frames import _check_pts, _frame_step, extract_pyav, folder, read_window
+from e3a.data.epic_frames import (
+    _check_pts,
+    _frame_step,
+    extract_pyav,
+    filter_retry_windows,
+    folder,
+    read_window,
+)
 
 
 def test_exact_epic_ticks():
@@ -87,6 +95,42 @@ def test_ordinal_keeps_pictures_across_pts_gap(tmp_path):
     assert result["decoded"] == 100 and result["late_windows"] == ["late"]
     with pytest.raises(ValueError, match="Unverified"):
         read_window(*job[:4], [61])
+    broken = tmp_path / "P30_08.MP4"
+    broken.touch()
+    bad = folder(tmp_path, broken, (48, 64), 95)
+    bad.mkdir(parents=True)
+    (bad / "unverified").write_text("decode failed")
+    report = tmp_path / "retry.json"
+    report.write_text(
+        json.dumps(
+            {
+                "experiment": "epic_v31",
+                "decoder": "ordinal",
+                "quality": 95,
+                "size": [48, 64],
+                "unique_frames": 4,
+                "videos": [
+                    result,
+                    {
+                        "video": str(broken),
+                        "requested": 1,
+                        "missing": 1,
+                        "problem": "decode failed",
+                    },
+                ],
+            }
+        )
+    )
+    windows = [
+        SimpleNamespace(frames=[SimpleNamespace(path=path)], narration_id=uid)
+        for path, uid in [(video, "ok"), (video, "late"), (broken, "bad")]
+    ]
+    kept, permits, counts = filter_retry_windows(windows, tmp_path, (48, 64), 95, report)
+    assert kept == windows[:1] and counts == {"excluded_decode": 1, "excluded_late": 1}
+    read_window(*job[:4], [59], permit=permits[video])
+    (bad / "unverified").write_text("changed")
+    with pytest.raises(ValueError):
+        filter_retry_windows(windows, tmp_path, (48, 64), 95, report)
     result = extract_pyav(job, checks, ordinal=True, cutoffs=[(62, 2.1, "safe")])
     assert result["missing"] == 0 and result["reused"] == 3
     images, _ = read_window(*job[:4], [59, 60, 61])

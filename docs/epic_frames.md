@@ -122,3 +122,16 @@ verification on other videos. It writes a separate *_retry.json report
 and preserves the original *_build.json. Counts in the retry report refer
 only to that subset. Skipped videos retain their previous checks, including
 any limitations of the original decoder's cutoff handling.
+
+### Optional V3.1 subset after a completed ordinal retry
+
+For exploratory training only, keep the same videos, annotations, cache,
+sampling schedule and resolution. Set E3A_EPIC_FRAMES, E3A_EPIC_STRICT=1
+and E3A_EPIC_RETRY_REPORT to the full path of the completed ordinal retry JSON.
+Run prepare_epic_frames.py --mode plan first. Both training and validation
+exclude videos with matching decode failure markers and omit late narration IDs
+from otherwise verified ordinal stores. Markers stay in place. Other videos keep
+their earlier checks. The retry report cannot attest to the actual cutoff times
+of videos skipped by that retry. Use a new output directory, preserve a copy
+of the report, and identify metrics as subset results. Unset E3A_EPIC_RETRY_REPORT
+before rebuilding data or running full evaluations.

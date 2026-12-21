@@ -16,7 +16,7 @@ from torch.utils.data import Dataset
 
 from ...config import DataConfig
 from ..cache import cached_arrays
-from ..epic_frames import read_window
+from ..epic_frames import filter_retry_windows, read_window
 from ..grounding import Grounding, read_links, resolve_grounding
 from ..video import Letterbox, read_frames_with_layout, video_info
 from .hoi4d_annotations import ActionSegment
@@ -511,6 +511,22 @@ class VISORDataset(Dataset):
                     raise ValueError(
                         f"Target links outside selected EPIC training windows: {sorted(missing)[:5]}"
                     )
+        self.retry_permits = {}
+        retry = os.environ.get("E3A_EPIC_RETRY_REPORT")
+        if retry and epic_protocol and split in ("train", "val"):
+            if not self.frame_root or os.environ.get("E3A_EPIC_STRICT") != "1":
+                raise ValueError("Retry subset requires E3A_EPIC_FRAMES and E3A_EPIC_STRICT=1")
+            if (config.frames_per_window, config.epic_sample_period_sec, config.epic_gap_sec) != (
+                8,
+                0.5,
+                1.0,
+            ):
+                raise ValueError("Retry subset requires the original V3.1 observation schedule")
+            self.windows, self.retry_permits, excluded = filter_retry_windows(
+                self.windows, self.frame_root, self.image_size, self.frame_quality, retry
+            )
+            self.coverage.update(excluded)
+            print(f"EPIC subset {split}: kept={len(self.windows)} {excluded}", flush=True)
         if not self.windows:
             raise ValueError(
                 f"No usable {config.source} {split} windows. Check RGB and annotation coverage."
@@ -562,7 +578,12 @@ class VISORDataset(Dataset):
                 if self.frame_root:
                     try:
                         decoded, original = read_window(
-                            self.frame_root, media, self.image_size, self.frame_quality, indices
+                            self.frame_root,
+                            media,
+                            self.image_size,
+                            self.frame_quality,
+                            indices,
+                            permit=self.retry_permits.get(media),
                         )
                     except (OSError, ValueError, TypeError, IndexError, KeyError, cv2.error) as err:
                         if os.environ.get("E3A_EPIC_STRICT") == "1":
