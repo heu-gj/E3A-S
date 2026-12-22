@@ -6,7 +6,16 @@ from torch.nn import functional as F
 
 
 @torch.no_grad()
-def resolve_instances(logits, visibility, threshold=0.5, *, ownership=False, pixel_only=False):
+def resolve_instances(
+    logits,
+    visibility,
+    threshold=0.5,
+    *,
+    ownership=False,
+    pixel_only=False,
+    trace=None,
+    duplicate_iou=0.7,
+):
     """Resolve confident visible surfaces only. Inputs are B,T,Q,H,W and B,T,Q."""
     outputs, scores = [], []
     for masks, vis in zip(logits.flatten(0, 1), visibility.flatten(0, 1), strict=True):
@@ -25,7 +34,7 @@ def resolve_instances(logits, visibility, threshold=0.5, *, ownership=False, pix
             (vis[:, None] == vis[None, :]) & (ids[:, None] < ids[None, :])
         )
         same_kind = hand[:, None] == hand[None, :]
-        duplicate = (iou >= 0.7) | (
+        duplicate = (iou >= duplicate_iou) | (
             hand[:, None]
             & hand[None, :]
             & (intersection >= 0.85 * torch.minimum(area[None, :], area[:, None]))
@@ -42,6 +51,15 @@ def resolve_instances(logits, visibility, threshold=0.5, *, ownership=False, pix
             else flat_logits.sigmoid() * vis.sigmoid()[:, None]
         )
         owner = confidence.masked_fill(~support, -1).argmax(0)
+        if trace is not None:
+            trace.append(
+                {
+                    "active": active,
+                    "keep": keep,
+                    "blocked_by": active[:, None] & stronger & duplicate & same_kind,
+                    "before_owner": support.view_as(masks).clone(),
+                }
+            )
         support &= ids[:, None] == owner
         outputs.append(masks.masked_fill(~support.view_as(masks), -20))
         scores.append(vis.masked_fill(~support.any(1), -20))

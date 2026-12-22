@@ -562,6 +562,7 @@ class E3A(nn.Module):
             kept = selected.sigmoid() >= geometry.visibility_threshold
             visible = vis.masked_fill(~kept, -20.0)
             if self.config.detail_ownership:
+                predictions["raw_instance_score_logits"] = score
                 predictions["instance_score_logits"] = selected
             predictions.update(
                 raw_mask_logits=raw,
