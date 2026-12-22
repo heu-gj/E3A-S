@@ -49,3 +49,32 @@ def test_trace(tmp_path, case):
     else:
         assert result["lost_gt_pixels_by_query"] == {3: 64}
         assert result["iou"]["Final"] == pytest.approx(0.6)
+
+
+def test_mask_variants():
+    from e3a.mask_trace import mask_variants
+
+    x = torch.full((1, 2, 6, 4, 4), -5.0)
+    x[:, :, 0, 0] = 1
+    x[:, :, 2, 1] = 1
+    x[:, :, 3, 2] = 1
+    x[:, :, 4, 3, :3] = 3
+    x[:, :, 5, 3, 2:] = 2
+    score = torch.logit(torch.tensor([0.44, 0.1, 0.44, 0.44, 0.58, 0.88])).expand(1, 2, 6)
+    quality = torch.logit(torch.tensor([0.8, 0.1, 0.71, 0.21, 0.6, 0.8])).expand(1, 2, 6)
+    resolved, selected = resolve_instances(x, score, pixel_only=True)
+    out = {
+        "raw_mask_logits": x,
+        "raw_instance_score_logits": score,
+        "mask_quality_logits": quality,
+        "mask_logits": resolved,
+        "instance_score_logits": selected,
+    }
+    cfg = SimpleNamespace(mask_threshold=0.5, visibility_threshold=0.5, min_mask_score=0.0)
+    runs = dict(mask_variants(out, cfg, 0.5))
+    assert len(runs) == 6
+    assert torch.equal(runs["baseline"], resolved[0] >= 0)
+    assert all(not masks[:, 0].any() for masks in runs.values())
+    assert runs["lower"][:, 3].any() and not runs["rescue"][:, 3].any()
+    assert runs["rescue"][:, 2].any() and not runs["baseline"][:, 2].any()
+    assert runs["baseline"][:, 4, 3, 2].all() and runs["baseline_weighted"][:, 5, 3, 2].all()

@@ -134,3 +134,43 @@ def trace_frame(batch, out, t, cfg, gate, directory, gt_id):
     }
     (directory / "trace.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     return result
+
+
+def mask_variants(out, cfg, gate):
+    """Replay V3.1 postprocessing for one window. No labels enter any variant."""
+    if (gate, cfg.visibility_threshold, cfg.mask_threshold, cfg.min_mask_score) != (
+        0.5,
+        0.5,
+        0.5,
+        0.0,
+    ):
+        raise ValueError("Sweep requires the V3.1 default thresholds")
+    raw = out["raw_mask_logits"][0]
+    logits = out["raw_instance_score_logits"][0]
+    quality = out["mask_quality_logits"][0].float().sigmoid()
+    for policy in ("baseline", "lower", "rescue"):
+        plain, weighted = [], []
+        for t, x in enumerate(raw):
+            # Keep the original NMS ranking and dedicated hand gates.
+            threshold = torch.full_like(logits[t], gate)
+            if policy == "lower":
+                threshold[2:] = 0.35
+            elif policy == "rescue":
+                threshold[2:].masked_fill_(quality[t, 2:] >= 0.60, 0.35)
+            debug = []
+            resolved, selected = resolve_instances(
+                x[None, None], logits[t][None, None], threshold, pixel_only=True, trace=debug
+            )
+            if policy == "baseline" and (
+                not torch.equal(resolved[0, 0], out["mask_logits"][0, t])
+                or not torch.equal(selected[0, 0], out["instance_score_logits"][0, t])
+            ):
+                raise ValueError("Replay mismatch with original inference")
+            # Nonempty support implies the resolver passed the per-query gate.
+            plain.append(resolved[0, 0].float().sigmoid() >= cfg.mask_threshold)
+            info = debug[0]
+            prob = x.float().sigmoid().masked_fill(~info["before_owner"], 0)
+            owners = composite(prob, info["keep"], logits[t].float().sigmoid(), cfg.mask_threshold)
+            weighted.append(owners == (1 + torch.arange(len(x), device=x.device))[:, None, None])
+        yield policy, torch.stack(plain)
+        yield policy + "_weighted", torch.stack(weighted)
